@@ -14,6 +14,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -483,6 +484,32 @@ class SesTemplateServiceTest {
         AwsException ex = assertThrows(AwsException.class,
                 () -> SesTemplateService.applyTemplateData("Hello {{name}}", data));
         assertEquals("MissingRenderingAttribute", ex.getErrorCode());
+    }
+
+    // Probed 2026-12-03 on TestRenderEmailTemplate: a dotted variable is a path into the data,
+    // through objects and array indexes, and a missing one is named whole.
+    @Test
+    void dottedVariable_isAPathIntoTheData() throws Exception {
+        JsonNode data = MAPPER.readTree("{\"user\":{\"name\":\"Alice\"},\"items\":[{\"name\":\"Bob\"}]}");
+        assertEquals("Alice, Bob and Alice", SesTemplateService.applyTemplateData(
+                "{{user.name}}, {{items.0.name}} and {{this.user.name}}", data));
+    }
+
+    @ParameterizedTest(name = "{0} with {1}")
+    @CsvSource(delimiter = '|', value = {
+        "user.name    | {}",
+        "user.name    | {\"user\":{}}",
+        "user.name    | {\"user\":{\"name\":null}}",
+        "user.name    | {\"user.name\":\"Alice\"}",
+        "items.0.name | {\"items\":[]}",
+        "items.0.name | {}",
+        "this.name    | {}"})
+    void dottedVariable_missing_isNamedWhole(String variable, String json) throws Exception {
+        JsonNode data = MAPPER.readTree(json);
+        AwsException ex = assertThrows(AwsException.class,
+                () -> SesTemplateService.applyTemplateData("{{" + variable + "}}", data));
+        assertEquals("MissingRenderingAttribute", ex.getErrorCode());
+        assertEquals("Attribute '" + variable + "' is not present in the rendering data.", ex.getMessage());
     }
 
     @Test
