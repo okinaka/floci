@@ -120,7 +120,8 @@ public class SesSendController {
             if (!content.has("Raw") && !content.has("Simple")) {
                 requireSendEmailTemplateContent(selector, template);
             }
-            List<MessageTag> emailTags = parseEmailTagsArray(request.path("EmailTags"), "EmailTags");
+            requireEmailTagMembers(request.path("EmailTags"));
+            List<MessageTag> emailTags = readEmailTagsArray(request.path("EmailTags"), "EmailTags");
             ListManagementOptions listManagement =
                     parseListManagementOptions(request.path("ListManagementOptions"));
 
@@ -743,24 +744,51 @@ public class SesSendController {
      * carries the {@code EmailTags} suffix. Returns an empty list when the node is absent so
      * callers can pass it through unconditionally.
      * The {@code fieldName} parameter is reported in the error message when an element is
-     * null.
+     * null. The grammar of a single send's tags is checked by the service, after the configuration set.
      */
-    private List<MessageTag> parseEmailTagsArray(JsonNode tagsNode, String fieldName) {
+    private List<MessageTag> readEmailTagsArray(JsonNode tagsNode, String fieldName) {
         List<MessageTag> out = new ArrayList<>();
         for (JsonNode t : tagsNode) {
             if (!t.isObject()) {
                 throw new AwsException("BadRequestException",
                         fieldName + " entries must be JSON objects.", 400);
             }
-            String name = JsonNodes.asText(t.path("Name"), null);
-            String value = JsonNodes.asText(t.path("Value"), null);
-            if (name == null || name.isBlank()) {
+            out.add(new MessageTag(JsonNodes.asText(t.path("Name"), null), JsonNodes.asText(t.path("Value"), null)));
+        }
+        return out;
+    }
+
+    // A SendEmail tag without a Name or a Value, or with a null one, is a model violation
+    // (probe-confirmed).
+    private static void requireEmailTagMembers(JsonNode tagsNode) {
+        List<String> violations = new ArrayList<>();
+        int index = 1;
+        for (JsonNode tag : tagsNode) {
+            if (tag.isObject()) {
+                if (!tag.hasNonNull("Name")) {
+                    violations.add(SmithyValidationErrors.notNullWithoutValue("emailTags." + index + ".member.name"));
+                }
+                if (!tag.hasNonNull("Value")) {
+                    violations.add(SmithyValidationErrors.notNullWithoutValue("emailTags." + index + ".member.value"));
+                }
+            }
+            index++;
+        }
+        if (!violations.isEmpty()) {
+            throw SmithyValidationErrors.badRequest(violations);
+        }
+    }
+
+    /** {@link #readEmailTagsArray} for a bulk send, whose only tag check is a blank name. */
+    private List<MessageTag> parseEmailTagsArray(JsonNode tagsNode, String fieldName) {
+        List<MessageTag> tags = readEmailTagsArray(tagsNode, fieldName);
+        for (MessageTag tag : tags) {
+            if (tag.name() == null || tag.name().isBlank()) {
                 throw new AwsException("BadRequestException",
                         "The tag name must be specified.", 400);
             }
-            out.add(new MessageTag(name, value));
         }
-        return out;
+        return tags;
     }
 
 }

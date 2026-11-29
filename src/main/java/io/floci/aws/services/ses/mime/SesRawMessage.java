@@ -114,6 +114,26 @@ public final class SesRawMessage {
     }
 
     /**
+     * Whether the message carries an {@code X-SES-MESSAGE-TAGS} header AWS refuses to read: every
+     * comma-separated entry must be one {@code name=value} pair with both sides present, spaces
+     * around them aside (probe-confirmed: {@code =v}, {@code name}, {@code name=}, {@code a=b,,c=d}
+     * and {@code a=b;c=d} are refused, {@code a = b} is read).
+     */
+    public static boolean hasMalformedMessageTags(Message message) {
+        String value = message == null ? null : headerValue(message, HEADER_MESSAGE_TAGS);
+        if (value == null) {
+            return false;
+        }
+        for (String pair : value.split(",", -1)) {
+            String[] sides = pair.split("=", -1);
+            if (sides.length != 2 || sides[0].isBlank() || sides[1].isBlank()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Parses an {@code X-SES-MESSAGE-TAGS} header body: a comma-separated list of
      * {@code name=value} pairs. Entries without a name are skipped.
      */
