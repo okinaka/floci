@@ -10,6 +10,8 @@ import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.services.ses.address.SesAddressLength;
 import io.floci.aws.services.ses.address.SesAddressSyntax;
+import io.floci.aws.services.ses.address.SesSendingIdentityArn;
+import io.floci.aws.services.ses.address.SesSendingIdentityArn.Member;
 import io.floci.aws.services.ses.mime.SesContentScan;
 import io.floci.aws.services.ses.mime.SesMimeParser;
 import io.floci.aws.services.ses.mime.SesRawMessage;
@@ -303,8 +305,9 @@ public class SesService {
         }
         if (requireVerifiedSender) {
             requireVerifiedSenders(List.of(
-                    new SendingAddress(request.source(), request.sourceArn()),
-                    new SendingAddress(request.returnPath(), request.returnPathArn())), request.region());
+                    new SendingAddress(request.source(), request.sourceArn(), Member.FROM),
+                    new SendingAddress(request.returnPath(), request.returnPathArn(), Member.RETURN_PATH)),
+                    request.region());
         }
         EmailContent.Simple content = switch (request.content()) {
             case EmailContent.Simple simple -> simple;
@@ -322,9 +325,20 @@ public class SesService {
 
     /**
      * An address a send uses as a sender, and the sending-authorization ARN of the identity that
-     * covers it, when the request names one.
+     * covers it, when the request names one. {@code member} is set for an ARN whose shape and
+     * alignment AWS was probed to check, and null for one that only marks a delegate: an
+     * {@code X-SES-*-ARN} header, a bulk send's ARN, and {@code SourceArn} on a v1 raw send, none of
+     * them probed with a malformed or misaligned value.
      */
-    private record SendingAddress(String address, String identityArn) {
+    private record SendingAddress(String address, String identityArn, Member member) {
+
+        SendingAddress(String address, String identityArn) {
+            this(address, identityArn, null);
+        }
+
+        boolean checksArn() {
+            return member != null && identityArn != null && !identityArn.isBlank();
+        }
     }
 
     // "The message must be sent from a verified email address or domain" (API_SendEmail), and the
@@ -333,17 +347,36 @@ public class SesService {
     // configuration set is reported ahead of an unverified sender, and an unverified sender or
     // return path ahead of a missing stored template and a tenant association 403 (probe-confirmed
     // on v2). Where AWS places it among the other validation errors has not been probed.
+    //
+    // An identity ARN member is checked here too (probe-confirmed with an unverified sender; its
+    // place among the other checks was not probed): a malformed or misaligned ARN is refused ahead
+    // of the unverified list, and an unverified address is listed by its ARN. An ARN given without
+    // its address is not read (probe-confirmed for a v1 ReturnPathArn of another account).
     private void requireVerifiedSenders(List<SendingAddress> senders, String region) {
         String accountId = callerAccountId();
         // A blank address is not used, and neither is the null reverse-path "<>".
-        List<String> unverified = senders.stream()
+        List<SendingAddress> used = senders.stream()
                 .filter(sender -> sender.address() != null)
-                .filter(sender -> !isAnotherAccountsIdentity(sender.identityArn(), accountId))
-                .map(sender -> extractEmailAddress(sender.address()))
-                .filter(address -> !address.isEmpty())
-                .filter(address -> !identityService.isVerifiedSender(address, region))
-                .distinct()
+                .map(sender -> new SendingAddress(extractEmailAddress(sender.address()), sender.identityArn(),
+                        sender.member()))
+                .filter(sender -> !sender.address().isEmpty())
                 .toList();
+        for (SendingAddress sender : used) {
+            if (sender.checksArn()) {
+                SesSendingIdentityArn.requireAligned(sender.member(), sender.identityArn(), sender.address(),
+                        region, accountId);
+            }
+        }
+        // One entry per address, named as its first use names it, and one per ARN.
+        Map<String, String> unverifiedByAddress = new LinkedHashMap<>();
+        for (SendingAddress sender : used) {
+            if (!isAnotherAccountsIdentity(sender.identityArn(), accountId)
+                    && !identityService.isVerifiedSender(sender.address(), region)) {
+                unverifiedByAddress.putIfAbsent(sender.address(),
+                        sender.checksArn() ? sender.identityArn() : sender.address());
+            }
+        }
+        List<String> unverified = unverifiedByAddress.values().stream().distinct().toList();
         if (!unverified.isEmpty()) {
             throw new AwsException("MessageRejected",
                     "Email address is not verified. The following identities failed the check in region "
@@ -369,21 +402,32 @@ public class SesService {
     // addresses to the identity that you specified in SourceArn"). AWS names no ARN for the Sender.
     // Whether AWS still checks a Return-Path header that the request's return path overrides has
     // not been probed; every address present is checked.
+    //
+    // Only an ARN passed as FromArn or ReturnPathArn (v2: the two identity ARN members) is checked
+    // for its shape and alignment, and only against the one address it was probed with: the first
+    // From mailbox, or on v2 the sender parameter, and the request's return path or else the
+    // Return-Path header. The other addresses it is paired with keep it as a delegate mark. A v1
+    // SourceArn is not checked: AWS ignores that parameter on SendRawEmail (probe-confirmed), where
+    // Floci still takes another account's for a delegate.
     private static List<SendingAddress> rawSendingAddresses(SendEmailRequest request, EmailContent.Raw raw,
                                                             SesRawMessage.Headers headers) {
         String sourceArn = firstNonBlank(request.sourceArn(), headers.sourceArn());
         String fromArn = firstNonBlank(request.fromArn(), headers.fromArn(), sourceArn);
         String returnPathArn = firstNonBlank(request.returnPathArn(), headers.returnPathArn(), sourceArn);
+        Member fromMember = firstNonBlank(request.fromArn()) == null ? null : Member.FROM;
+        Member returnPathMember = firstNonBlank(request.returnPathArn()) == null ? null : Member.RETURN_PATH;
         List<SendingAddress> senders = new ArrayList<>();
-        senders.add(new SendingAddress(request.source(), sourceArn));
+        senders.add(new SendingAddress(request.source(), sourceArn, raw.fromHeaderAsFallback() ? fromMember : null));
         if (raw.checksFromHeader(request.hasSource())) {
-            for (String from : headers.fromAddresses()) {
-                senders.add(new SendingAddress(from, fromArn));
+            List<String> fromAddresses = headers.fromAddresses();
+            for (int i = 0; i < fromAddresses.size(); i++) {
+                senders.add(new SendingAddress(fromAddresses.get(i), fromArn, i == 0 ? fromMember : null));
             }
         }
         senders.add(new SendingAddress(headers.sender(), null));
-        senders.add(new SendingAddress(request.returnPath(), returnPathArn));
-        senders.add(new SendingAddress(headers.returnPath(), returnPathArn));
+        senders.add(new SendingAddress(request.returnPath(), returnPathArn, returnPathMember));
+        senders.add(new SendingAddress(headers.returnPath(), returnPathArn,
+                firstNonBlank(request.returnPath()) == null ? returnPathMember : null));
         return senders;
     }
 
@@ -595,6 +639,11 @@ public class SesService {
         SesAddressSyntax.requireFromHeaderAt(request, raw, parsed.message());
         SesAddressLength.requireRaw(request, raw, parsed.message());
         if (requireVerifiedSender) {
+            // A raw send refuses a malformed FromArn or ReturnPathArn even with no address to pair
+            // it with (probe-confirmed for a v1 ReturnPathArn on a message without a Return-Path).
+            String accountId = callerAccountId();
+            SesSendingIdentityArn.requireIdentity(Member.FROM, request.fromArn(), region, accountId);
+            SesSendingIdentityArn.requireIdentity(Member.RETURN_PATH, request.returnPathArn(), region, accountId);
             requireVerifiedSenders(rawSendingAddresses(request, raw, headers), region);
             // v2 refuses a paused account only here, after the sender check; v1 SendRawEmail has
             // already refused it ahead of every check (probe-confirmed).
