@@ -59,7 +59,9 @@
 # src/main/resources/aws/rest-routes.json, the REST routes IamActionRegistry checks a request no rule
 # maps by, and IamRestRouteCoverageTest checks the rules against, is generated from botocore's models
 # by tools/aws/regen_rest_routes.py. A model it adds also needs make iam-authorized-actions-sync, whose
-# check fails until the actions of no resource type list the model's scope.
+# check fails until the actions of no resource type list the model's scope. A route an earlier botocore
+# release gave an operation, which Floci still serves, comes from tools/aws/sources/superseded-rest-routes.json,
+# vendored by tools/aws/fetch_superseded_rest_routes.py (make documented-routes-sync).
 # src/main/resources/aws/iam-paginators.json, what each paged IAM list pages by, is generated
 # from botocore's IAM model and paginators by tools/aws/regen_iam_paginators.py.
 # src/main/resources/aws/iam-cloudtrail-shapes.json, how a CloudTrail record names and types an IAM
@@ -661,7 +663,9 @@ REQUEST_CONDITION_KEYS_PATHS := src/main/resources/aws/request-condition-keys.js
 	tools/aws/test_fetch_route53_conditions.py tools/aws/sources/sts-source-identity.json \
 	tools/aws/fetch_sts_source_identity.py tools/aws/test_fetch_sts_source_identity.py
 DOCUMENTED_ROUTES_PATHS := src/main/resources/aws/rest-routes.json tools/aws/regen_rest_routes.py \
-	tools/aws/test_regen_rest_routes.py tools/aws/regen_partitions.py tools/aws/regen_query_services.py
+	tools/aws/test_regen_rest_routes.py tools/aws/regen_partitions.py tools/aws/regen_query_services.py \
+	tools/aws/sources/superseded-rest-routes.json tools/aws/fetch_superseded_rest_routes.py \
+	tools/aws/test_fetch_superseded_rest_routes.py
 IAM_REQUEST_RESOURCES_PATHS := src/main/resources/aws/iam-request-resources.json \
 	tools/aws/regen_iam_request_resources.py $(IAM_PASSED_ROLES_GENERATOR) \
 	tools/aws/test_regen_iam_request_resources.py tools/aws/sources/athena-glue-ddl-permissions.json \
@@ -735,7 +739,7 @@ iam-data-verify: ## CI gate (online): every vendored IAM file must still match A
 	if covers "$(REQUEST_CONDITION_KEYS_PATHS)" "the request condition key table"; then \
 		$(MAKE) --no-print-directory request-condition-keys-verify || requestkeys=$$?; \
 	fi; \
-	if covers "$(DOCUMENTED_ROUTES_PATHS)" "the REST routes AWS documents for endpoints botocore does not model"; then \
+	if covers "$(DOCUMENTED_ROUTES_PATHS)" "the REST routes no current botocore model gives"; then \
 		$(MAKE) --no-print-directory documented-routes-verify || routes=$$?; \
 	fi; \
 	if covers "$(CLOUDTRAIL_S3_DATA_EVENTS_PATHS)" "the names CloudTrail records S3 data events under"; then \
@@ -772,7 +776,7 @@ iam-data-verify: ## CI gate (online): every vendored IAM file must still match A
 		if [ $$conditionkeys -ne 0 ]; then echo "       the IAM condition key table"; fi; \
 		if [ $$s3control -ne 0 ]; then echo "       the S3 Control tag condition key table"; fi; \
 		if [ $$requestkeys -ne 0 ]; then echo "       the request condition key table"; fi; \
-		if [ $$routes -ne 0 ]; then echo "       the REST routes AWS documents, see its message above"; fi; \
+		if [ $$routes -ne 0 ]; then echo "       the REST routes no current botocore model gives, see its message above"; fi; \
 		if [ $$cloudtrail -ne 0 ]; then echo "       the names CloudTrail records S3 data events under, see its message above"; fi; \
 		exit 1; \
 	fi
@@ -1015,10 +1019,14 @@ request-condition-keys-verify: ## Check the request condition action keys agains
 	$(PYTHON) tools/aws/regen_request_condition_keys.py --verify
 
 .PHONY: documented-routes-sync documented-routes-verify
-documented-routes-sync: ## Read the REST routes AWS documents for endpoints botocore does not model again (commit the result)
+documented-routes-sync: ## Read the REST routes no current botocore model gives again: the endpoints AWS documents and the routes an earlier release had (commit the result)
+	$(PYTHON) tools/aws/fetch_superseded_rest_routes.py
 	$(PYTHON) tools/aws/regen_rest_routes.py --fetch-documented
-documented-routes-verify: ## CI gate (online): the vendored documented REST routes must still be the ones AWS's pages give
-	$(PYTHON) tools/aws/regen_rest_routes.py --verify
+documented-routes-verify: ## CI gate (online): the vendored documented and superseded REST routes must still be the ones their sources give
+	@documented=0; superseded=0; \
+	$(PYTHON) tools/aws/regen_rest_routes.py --verify || documented=$$?; \
+	$(PYTHON) tools/aws/fetch_superseded_rest_routes.py --verify || superseded=$$?; \
+	[ $$documented -eq 0 ] && [ $$superseded -eq 0 ]
 
 cloudtrail-s3-data-events-sync: ## Regenerate src/main/resources/aws/cloudtrail-s3-data-events.json (online; commit the result)
 	$(PYTHON) tools/aws/regen_cloudtrail_s3_data_events.py

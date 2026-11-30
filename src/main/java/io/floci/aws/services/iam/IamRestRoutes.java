@@ -48,7 +48,9 @@ import java.util.regex.Pattern;
  *
  * <p>An operation may have alternative routes, the bare paths a shared controller also serves it on, with where
  * the request carries the members the path no longer holds, and the alternative's own method when it is not the
- * operation's: API Gateway v1 tags with a PUT, and the shared tags controller's bare path tags with a POST.
+ * operation's: API Gateway v1 tags with a PUT, and the shared tags controller's bare path tags with a POST. A route
+ * an earlier botocore release gave an operation, which its controller still serves for the SDKs built before the
+ * model moved it, is an alternative too: SES v2 listed its identities with a GET before its model made it a POST.
  *
  * <p>A model AWS documents on a page of its own rather than in botocore (its {@code documented} block, Glue's Iceberg
  * REST endpoint) routes another API's requests: Apache Iceberg's REST catalog, whose bodies carry none of the Glue

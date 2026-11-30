@@ -1,0 +1,34 @@
+{
+  "_source": {
+    "fetcher": "tools/aws/fetch_superseded_rest_routes.py",
+    "retrieved": "2026-11-30",
+    "pages": [
+      "https://raw.githubusercontent.com/boto/botocore/1.43.104/botocore/data/sesv2/2019-09-27/service-2.json"
+    ]
+  },
+  "models": {
+    "sesv2": {
+      "botocore": "1.43.104",
+      "apiVersion": "2019-09-27",
+      "page": "https://raw.githubusercontent.com/boto/botocore/1.43.104/botocore/data/sesv2/2019-09-27/service-2.json",
+      "operations": {
+        "ListConfigurationSets": {
+          "method": "GET",
+          "requestUri": "/v2/email/configuration-sets",
+          "located": {
+            "NextToken": "?NextToken",
+            "PageSize": "?PageSize"
+          }
+        },
+        "ListEmailIdentities": {
+          "method": "GET",
+          "requestUri": "/v2/email/identities",
+          "located": {
+            "NextToken": "?NextToken",
+            "PageSize": "?PageSize"
+          }
+        }
+      }
+    }
+  }
+}

@@ -588,7 +588,8 @@ for its own API's members alone: a v1 `SendEmail` names its identity by its `Sou
 template its `Content.Template` (`DefaultContent.Template` for `SendBulkEmail`) names by `TemplateName` or
 `TemplateArn`; one with inline `TemplateContent` names none. `ListConfigurationSets` and `ListEmailIdentities` are
 `POST /v2/email/list-configuration-sets` and `POST /v2/email/list-identities` in the model; the `GET` routes
-an SDK built before that still sends are served but match no route of the model, so they are not checked.
+an SDK built before that still sends, `GET /v2/email/configuration-sets` and `GET /v2/email/identities`, are
+checked as the same two operations.
 
 SES publishes to an SNS topic as `ses.amazonaws.com`, so the topic's policy decides whether it may,
 whatever the sender's own SNS permissions: an event destination's events with the configuration set's

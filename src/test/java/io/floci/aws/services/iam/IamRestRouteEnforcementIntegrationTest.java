@@ -886,6 +886,32 @@ class IamRestRouteEnforcementIntegrationTest {
     }
 
     /**
+     * SES v2 listed its identities and configuration sets with a GET before its model moved both to a POST, and an
+     * SDK built before that still sends the GET: it is checked as the same operation, so neither a caller holding no
+     * SES grant nor one explicitly denied the action lists anything by it.
+     */
+    @Test
+    void theGetsSesV2ListedByBeforeItsModelMovedThemAreCheckedAsTheirListOperations() {
+        String user = user("route-ses-list");
+
+        policy(user, allow("sqs:ListQueues", "*"));
+        refused(as(user, "ses").get("/v2/email/identities").then(), "ses:ListEmailIdentities");
+        refused(as(user, "ses").get("/v2/email/configuration-sets").then(), "ses:ListConfigurationSets");
+        refused(as(user, "ses").queryParam("PageSize", 1).get("/v2/email/identities").then(),
+                "ses:ListEmailIdentities");
+
+        policy(user, allow("ses:*", "*") + "," + deny("ses:ListEmailIdentities", "*") + ","
+                + deny("ses:ListConfigurationSets", "*"));
+        refused(as(user, "ses").get("/v2/email/identities").then(), "ses:ListEmailIdentities");
+        refused(as(user, "ses").get("/v2/email/configuration-sets").then(), "ses:ListConfigurationSets");
+        refused(as(user, "ses").body("{}").post("/v2/email/list-identities").then(), "ses:ListEmailIdentities");
+
+        policy(user, allow("ses:ListEmailIdentities", "*") + "," + allow("ses:ListConfigurationSets", "*"));
+        as(user, "ses").get("/v2/email/identities").then().statusCode(200);
+        as(user, "ses").get("/v2/email/configuration-sets").then().statusCode(200);
+    }
+
+    /**
      * A route of Lake Formation, Macie or Inspector that AWS authorizes on no resource type is checked as its vendored
      * route's operation, Macie's on the paths it shares with other services among them: refused
      * without its action, past the check with it.

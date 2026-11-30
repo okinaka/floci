@@ -71,6 +71,7 @@ def test_a_model_that_is_not_rest_is_refused():
 
 def test_check_passes_on_a_fresh_generation_and_fails_on_a_stale_one(tmp_path, monkeypatch):
     monkeypatch.setattr(r, "DOCUMENTED", {})
+    monkeypatch.setattr(r, "load_superseded", lambda: {})
     for name in r.MODELS:
         directory = tmp_path / "data" / name / "2020-01-01"
         directory.mkdir(parents=True)
@@ -273,6 +274,55 @@ def test_an_alternative_is_keyed_by_its_own_method():
                                  PutTags=("PUT", "/tags"))}, "test")
 
 
+EARLIER = {"sesv2": {"ListThings": {"method": "GET", "requestUri": "/things",
+                                     "located": {"NextToken": "?NextToken"}}}}
+
+
+def test_a_superseded_route_is_an_alternative_with_its_own_method_and_member_locations():
+    moved = {"sesv2": model("rest-json", "2020-01-01", ListThings=("POST", "/list-things"),
+                             CreateThing=("POST", "/things"))}
+    doc = r.build(moved, "test", superseded=EARLIER)
+    assert doc["models"]["sesv2"]["operations"]["ListThings"] == {"method": "POST", "requestUri": "/list-things",
+        "alternatives": [{"method": "GET", "requestUri": "/things", "located": {"NextToken": "?NextToken"}}]}
+    assert json.loads(r.render(doc)) == doc
+    # One of the route's own method says none, as a shared tags route's bare alternative does.
+    same = {"sesv2": model("rest-json", "2020-01-01", ListThings=("GET", "/list-things"))}
+    assert r.build(same, "test", superseded=EARLIER)["models"]["sesv2"]["operations"]["ListThings"][
+        "alternatives"] == [{"requestUri": "/things", "located": {"NextToken": "?NextToken"}}]
+
+
+def test_a_superseded_route_the_model_no_longer_moves_or_another_operation_takes_is_refused():
+    with pytest.raises(SystemExit, match="has no ListThings"):
+        r.build({"sesv2": model("rest-json", "2020-01-01", Ping=("GET", "/ping"))}, "test", superseded=EARLIER)
+    with pytest.raises(SystemExit, match="is the one sesv2 gives it"):
+        r.build({"sesv2": model("rest-json", "2020-01-01", ListThings=("GET", "/things"))}, "test",
+                superseded=EARLIER)
+    with pytest.raises(SystemExit, match="one route names more than one operation"):
+        r.build({"sesv2": model("rest-json", "2020-01-01", ListThings=("POST", "/list-things"),
+                                 DescribeThings=("GET", "/things"))}, "test", superseded=EARLIER)
+
+
+def test_a_superseded_route_of_a_model_the_routes_are_not_read_for_is_refused():
+    # A model left out of the build would lose its superseded routes without a word, each staying unchecked.
+    with pytest.raises(SystemExit, match="name things, which the routes are not read for"):
+        r.build({"sesv2": model("rest-json", "2020-01-01", ListThings=("POST", "/list-things"))}, "test",
+                superseded={**EARLIER, "things": EARLIER["sesv2"]})
+
+
+def test_a_superseded_route_of_an_operation_carrying_a_member_outside_its_body_is_refused():
+    # The earlier route's locations override where the current body has a member, never where its path or query has.
+    moved = shaped(model("rest-json", "2020-01-01", ListThings=("POST", "/owners/{owner}/list-things")), "ListThings",
+                   {"Owner": ("uri", "owner")})
+    with pytest.raises(SystemExit, match="carries Owner of ListThings outside its body"):
+        r.build({"sesv2": moved}, "test", superseded=EARLIER)
+
+
+def test_the_vendored_superseded_routes_are_read_by_model_and_operation():
+    assert r.load_superseded()["sesv2"]["ListEmailIdentities"] == {
+        "method": "GET", "requestUri": "/v2/email/identities",
+        "located": {"NextToken": "?NextToken", "PageSize": "?PageSize"}}
+
+
 def test_a_label_its_controller_lets_span_slashes_keeps_the_models_one_segment():
     # API Gateway v2's controller serves /v2/tags/{resourceArn: .+} and EKS's its access entries under
     # {principalArn: .+}, so an ARN sent unencoded reaches them; the routes keep the model's labels all the same, and
@@ -405,6 +455,7 @@ def test_a_link_that_anchors_no_method_or_a_page_with_no_row_of_the_type_is_refu
 
 def test_check_carries_the_documented_routes_over_and_verify_compares_them_with_the_page(tmp_path, monkeypatch):
     monkeypatch.setattr(r, "DOCUMENTED", {"glue-iceberg-rest": GLUE})
+    monkeypatch.setattr(r, "load_superseded", lambda: {})
     for name in r.MODELS:
         directory = tmp_path / "data" / name / "2020-01-01"
         directory.mkdir(parents=True)

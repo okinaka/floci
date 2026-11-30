@@ -22,6 +22,11 @@ otherwise. Supported shared-controller alternatives are generated beside the mod
 member-location overrides for the bare route, and its own method where that is not the operation's.
 These alternatives describe existing Floci compatibility paths, not additional botocore operations.
 
+A route an earlier botocore release gave an operation, which the service and Floci still serve for the SDKs built
+before the model moved it, is an alternative too, with its own method and where its request carries the members the
+current route has in its body. It is read from `tools/aws/sources/superseded-rest-routes.json`, which
+`fetch_superseded_rest_routes.py` vendors from that release's model.
+
 The models are botocore's `<model>/<apiVersion>/service-2.json` (Apache-2.0,
 https://github.com/boto/botocore), the latest API version of each, located as
 `regen_query_services.py` locates them. Which models are read, and which credential scope Floci
@@ -57,6 +62,7 @@ from regen_query_services import latest_model_dir, load_model
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = REPO_ROOT / "src/main/resources/aws/rest-routes.json"
+SUPERSEDED_SOURCE = REPO_ROOT / "tools/aws/sources/superseded-rest-routes.json"
 
 # botocore model -> the credential scope Floci authorizes its requests under.
 MODELS: dict[str, str] = {
@@ -340,12 +346,44 @@ def carried_documented(current: str) -> dict[str, dict]:
 METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
 
 
+def load_superseded(source: Path | None = None) -> dict[str, dict[str, dict]]:
+    """Each model's operations with the route an earlier botocore release gave them, as the vendored source has
+    them."""
+    document = json.loads((source or SUPERSEDED_SOURCE).read_text(encoding="utf-8"))
+    return {name: model["operations"] for name, model in document["models"].items()}
+
+
+def superseded_alternative(name: str, model: dict, operation: str, route: dict | None, earlier: dict) -> dict:
+    """The alternative an operation's earlier route is, with its method where that is not the route's. An operation
+    the model no longer has, or one whose route is the earlier one again, has none: the source is stale. So has one
+    whose current request carries a member outside its body: the earlier route's locations say where it has the
+    members the current body holds, and a member the current route has in its path, its query or a header would be
+    read from there on the earlier route too, which the source cannot correct."""
+    if route is None:
+        raise SystemExit(f"error: {name} has no {operation} to keep the superseded route of")
+    if (earlier["method"], earlier["requestUri"]) == (route["method"], route["requestUri"]):
+        raise SystemExit(f"error: the superseded route of {operation} is the one {name} gives it")
+    shape = model["operations"][operation].get("input", {}).get("shape")
+    outside = sorted(member for member, declared in model.get("shapes", {}).get(shape, {}).get("members", {}).items()
+                     if declared.get("location") is not None)
+    if outside:
+        raise SystemExit(f"error: {name} carries {', '.join(outside)} of {operation} outside its body, where its "
+                         f"superseded route cannot say it has them")
+    alternative = {"requestUri": earlier["requestUri"], "located": earlier["located"]}
+    return alternative if earlier["method"] == route["method"] else {"method": earlier["method"], **alternative}
+
+
 def build(models: dict[str, dict], provenance: str, documented: dict[str, dict] | None = None,
-          elsewhere: dict[str, dict[str, str]] | None = None) -> dict:
+          elsewhere: dict[str, dict[str, str]] | None = None,
+          superseded: dict[str, dict[str, dict]] | None = None) -> dict:
     """The vendored document from each loaded model, and the routes of each documented endpoint. `elsewhere` gives
-    each model's operations signed for another service (`signed_elsewhere`)."""
+    each model's operations signed for another service (`signed_elsewhere`), `superseded` those an earlier release
+    gave another route (`load_superseded`)."""
     routes = {}
     denial_statuses = {}
+    unread = sorted(set(superseded or {}) - set(models))
+    if unread:
+        raise SystemExit(f"error: the superseded routes name {', '.join(unread)}, which the routes are not read for")
     for name in sorted(models):
         model = models[name]
         if model["metadata"].get("protocol") not in ("rest-json", "rest-xml"):
@@ -366,6 +404,9 @@ def build(models: dict[str, dict], provenance: str, documented: dict[str, dict] 
             if operation in shared:
                 route["alternatives"] = [bare_tags_route(http["method"])]
             operations[operation] = route
+        for operation, earlier in sorted((superseded or {}).get(name, {}).items()):
+            alternative = superseded_alternative(name, model, operation, operations.get(operation), earlier)
+            operations[operation].setdefault("alternatives", []).append(alternative)
         routes[name] = {
             "credentialScope": MODELS[name],
             "apiVersion": model["metadata"]["apiVersion"],
@@ -597,7 +638,8 @@ def main(argv: list[str] | None = None) -> int:
     data, provenance = resolve_botocore_data(args.botocore_data)
     models = load_models(data)
     rulesets, partitions = load_rulesets(data)
-    fresh = render(build(models, provenance, documented, signed_elsewhere(models, rulesets, partitions)))
+    fresh = render(build(models, provenance, documented, signed_elsewhere(models, rulesets, partitions),
+                         load_superseded()))
 
     if args.check:
         if strip_source(current) != strip_source(fresh):
