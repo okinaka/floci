@@ -1746,7 +1746,10 @@ public class SesService {
         Tenant tenant = anyBulkRecipient(request.entries())
                 ? requireSendingTenant(request.tenantName(), request.region(), null, () -> null)
                 : null;
-        configSetService.validateForSending(request.configurationSetName(), request.region());
+        // A bulk send looks the configuration set up here and refuses a paused one only after the
+        // sender check, unlike a single send (probe-confirmed on v2 SendBulkEmail and v1
+        // SendBulkTemplatedEmail).
+        configSetService.requireExistsForSending(request.configurationSetName(), request.region());
         if (!request.recipientLimitPerEntry()) {
             for (BulkEmailEntry entry : request.entries()) {
                 int recipientCount = recipientCount(entry);
@@ -1760,8 +1763,9 @@ public class SesService {
 
         // When no entry names a recipient, SES answers every entry the same, whatever its lists hold
         // (probe-confirmed for null elements, empty lists and an empty Destination). No sender is
-        // checked then, so a paused account is still refused (unprobed).
+        // checked then, so a paused configuration set or account is still refused (unprobed).
         if (!anyBulkRecipient(request.entries())) {
+            configSetService.requireSendingNotPaused(request.configurationSetName(), request.region());
             accountService.requireAccountSendingEnabled(request.region());
             return request.entries().stream()
                     .map(entry -> BulkEmailEntryResult.failure(BulkEmailEntryResult.Status.INVALID_PARAMETER,
@@ -1774,10 +1778,13 @@ public class SesService {
         // The sender and return path are checked once for the whole call, then a stored template is
         // looked up, then the tenant associations, as on a single send (probe-confirmed). A paused
         // account is refused after the sender check (probe-confirmed); placing it ahead of the
-        // template lookup is a choice.
+        // template lookup is a choice. A paused configuration set is refused after the sender check
+        // too (probe-confirmed); placing it ahead of the paused account, as on a single send, is a
+        // choice.
         requireVerifiedSenders(List.of(
                 new SendingAddress(request.source(), request.sourceArn()),
                 new SendingAddress(request.returnPath(), request.returnPathArn())), request.region());
+        configSetService.requireSendingNotPaused(request.configurationSetName(), request.region());
         accountService.requireAccountSendingEnabled(request.region());
         EmailContent.InlineTemplate template = switch (request.defaultContent()) {
             case EmailContent.Template stored -> templateService.inline(stored, request.region());
