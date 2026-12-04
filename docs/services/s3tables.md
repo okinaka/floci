@@ -79,6 +79,32 @@ you enable the configuration again. Snapshots store the setting only for enabled
 buckets. Before downgrading Floci, delete active metrics configurations and
 stop Floci cleanly so the file-backed stores flush the updated records.
 
+## Iceberg REST endpoint
+
+Floci serves Amazon S3 Tables' [Iceberg REST endpoint](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-integrating-open-source.html) at `/iceberg` on the Floci endpoint (`https://s3tables.<region>.amazonaws.com/iceberg` on AWS), signed for the `s3tables` service. A request to `/iceberg` signed for `glue` reaches [AWS Glue's endpoint](glue.md#iceberg-rest-endpoint) instead. The warehouse is a table bucket's ARN, and `GetConfig` answers the path prefix `{prefix}` as that ARN URL-encoded.
+
+```python
+spark = (SparkSession.builder
+    .config("spark.sql.catalog.s3tables", "org.apache.iceberg.spark.SparkCatalog")
+    .config("spark.sql.catalog.s3tables.type", "rest")
+    .config("spark.sql.catalog.s3tables.uri", "http://localhost:4566/iceberg")
+    .config("spark.sql.catalog.s3tables.warehouse", "arn:aws:s3tables:us-east-1:000000000000:bucket/local-warehouse")
+    .config("spark.sql.catalog.s3tables.rest.sigv4-enabled", "true")
+    .config("spark.sql.catalog.s3tables.rest.signing-name", "s3tables")
+    .getOrCreate())
+```
+
+The operations served are `GetConfig`, `ListNamespaces`, `CreateNamespace`, `LoadNamespaceMetadata`, `DeleteNamespace`, `ListTables`, `CreateTable`, `LoadTable`, `TableExists`, `UpdateTable` and `DeleteTable`, and `GetConfig` lists their routes in `endpoints`. They act on the bucket's own namespaces and tables, in the Region and account its ARN names: a table created here is an S3 Tables table at its warehouse location, and each commit writes the next metadata file there and moves the table's metadata location with its version token, a stale token answering `CommitFailedException` (409). The commit path is the one AWS Glue's endpoint uses for a federated table bucket. A bucket the caller does not hold answers `NoSuchWarehouseException` (404).
+
+Floci refuses with `BadRequestException` (400) what an S3 Tables table cannot be: a namespace of more than one level, a namespace property other than the `owner` Spark adds to every `CREATE NAMESPACE` (which is let go), a create that names a location, a staged create (`stage-create`), a commit that moves a table out of its warehouse, and a `DeleteTable` without `purgeRequested=true`, since dropping a table deletes its warehouse, data and all, as S3 Tables' `DeleteTable` does.
+
+Under IAM enforcement, each route is checked as the first S3 Tables action the S3 User Guide lists for its operation, on the table bucket its `{prefix}` (or `GetConfig`'s `warehouse`) names, or on the table its path names. Two checks differ from AWS's:
+
+- `s3tables:PutTableData` and `s3tables:GetTableData`, which the guide lists after the first action for `CreateTable`, `LoadTable` and `UpdateTable`, are not checked.
+- `RenameTable` is checked on the tables of the bucket its `{prefix}` names (`<bucket ARN>/table/*`), not on the table its body renames.
+
+Not yet: `RenameTable` (`POST /v1/{prefix}/tables/rename`) and `UpdateNamespaceProperties` are not served.
+
 ## Example
 
 ```bash
