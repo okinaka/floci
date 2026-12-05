@@ -1,6 +1,7 @@
 package io.floci.aws.services.ses.mime;
 
 import io.floci.aws.services.ses.model.MessageTag;
+import org.apache.james.mime4j.dom.Message;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
@@ -157,6 +158,24 @@ class SesRawMessageTest {
         assertEquals("", h.sourceArn());
         assertEquals("", h.fromArn());
         assertEquals("", h.returnPathArn());
+    }
+
+    @Test
+    void hasMalformedMessageTags_requiresNameValuePairs() {
+        for (String header : List.of("=v", "campaign", "a=", "a=b,,c=d", "a=b;c=d", "a=b,", " =v")) {
+            assertTrue(SesRawMessage.hasMalformedMessageTags(messageWithTags(header)), header);
+        }
+        for (String header : List.of("a=b", "a = b", "a=b, c=d", "bad name=v")) {
+            assertFalse(SesRawMessage.hasMalformedMessageTags(messageWithTags(header)), header);
+        }
+        assertFalse(SesRawMessage.hasMalformedMessageTags(null));
+        assertFalse(SesRawMessage.hasMalformedMessageTags(
+                SesRawMessage.parseRawMessage("From: a@example.com\r\n\r\nbody").message()));
+    }
+
+    private static Message messageWithTags(String header) {
+        return SesRawMessage.parseRawMessage(
+                "From: a@example.com\r\nX-SES-MESSAGE-TAGS: " + header + "\r\n\r\nbody").message();
     }
 
     @Test
