@@ -111,11 +111,33 @@ public class SesIdentityService implements SesTaggable {
             if (existing != null) {
                 return existing;
             }
-            identity = newDomainIdentity(domain);
+            identity = newDomainIdentityWithoutEasyDkim(domain);
             identityStore.put(key, identity);
         }
         LOG.infov("Verified domain identity: {0} in region {1}", domain, region);
         return identity;
+    }
+
+    /**
+     * A domain registered by v1 VerifyDomainIdentity has no Easy DKIM until VerifyDomainDkim starts
+     * it (probed 2026-11-26): signing is off, the status is NotStarted, there are no tokens and no
+     * current key, and the next key reads RSA_1024_BIT. The token list is empty rather than null,
+     * since null marks a record stored before tokens existed, which a read fills in.
+     */
+    private Identity newDomainIdentityWithoutEasyDkim(String domain) {
+        Identity identity = new Identity(domain, "Domain");
+        identity.setVerificationStatus("Pending");
+        identity.setDkimTokens(new ArrayList<>());
+        identity.setDkimNextSigningKeyLength("RSA_1024_BIT");
+        identity.setDkimCurrentSigningKeyLength(null);
+        return identity;
+    }
+
+    /** True for a domain that only v1 VerifyDomainIdentity has set up: see {@link #verifyDomainIdentity}. */
+    public static boolean easyDkimNotStarted(Identity identity) {
+        return "Domain".equals(identity.getIdentityType())
+                && "AWS_SES".equals(identity.getDkimSigningAttributesOrigin())
+                && identity.getDkimTokens() != null && identity.getDkimTokens().isEmpty();
     }
 
     private Identity newDomainIdentity(String domain) {
@@ -575,20 +597,22 @@ public class SesIdentityService implements SesTaggable {
         // DKIM is a domain concept and an email reports its parent domain's DKIM (via effectiveDkimSource),
         // so toggling DKIM on an email whose parent domain is a registered identity is a no-op that leaves
         // the domain untouched, matching real AWS, regardless of whether the email identity itself exists.
+        // A domain without Easy DKIM refuses the toggle, for itself and for an address under it.
+        String domain = identityValue.contains("@")
+                ? identityValue.substring(identityValue.indexOf('@') + 1)
+                : identityValue;
         if (identityValue.contains("@")) {
-            String domain = identityValue.substring(identityValue.indexOf('@') + 1);
-            if (identityStore.get(identityKey(region, domain)).isPresent()) {
+            Identity parent = identityStore.get(identityKey(region, domain)).orElse(null);
+            if (parent != null) {
+                if (easyDkimNotStarted(parent)) {
+                    throw notVerifiedForDkimSigning(domain, true);
+                }
                 return;
             }
         }
         Identity identity = identityStore.get(identityKey(region, identityValue)).orElse(null);
-        if (identity == null) {
-            String domain = identityValue.contains("@")
-                    ? identityValue.substring(identityValue.indexOf('@') + 1)
-                    : identityValue;
-            // v1-native code; the v2 controller remaps InvalidParameterValue -> BadRequestException.
-            throw new AwsException("InvalidParameterValue",
-                    "Domain " + domain + " is not verified for DKIM signing.", 400);
+        if (identity == null || easyDkimNotStarted(identity)) {
+            throw notVerifiedForDkimSigning(domain, identity != null);
         }
 
         // Only toggle the signing flag. DkimVerificationStatus tracks DNS record detection (via the
@@ -597,6 +621,17 @@ public class SesIdentityService implements SesTaggable {
         identity.setDkimEnabled(signingEnabled);
         identityStore.put(identityKey(region, identityValue), identity);
         LOG.infov("Updated DKIM attributes for {0}: signingEnabled={1}", identityValue, signingEnabled);
+    }
+
+    /**
+     * SES puts the domain in angle brackets when it is a registered identity without Easy DKIM, and
+     * not when the identity is unregistered (both probed on v1). v1-native code; the v2 controller
+     * remaps InvalidParameterValue to BadRequestException.
+     */
+    private static AwsException notVerifiedForDkimSigning(String domain, boolean registered) {
+        String named = registered ? "<" + domain + ">" : domain;
+        return new AwsException("InvalidParameterValue",
+                "Domain " + named + " is not verified for DKIM signing.", 400);
     }
 
     private List<String> generateDkimTokens() {
@@ -628,10 +663,23 @@ public class SesIdentityService implements SesTaggable {
     }
 
     /**
+     * Starts Easy DKIM on a domain VerifyDomainIdentity registered without it. SES turns signing on
+     * and replaces the 1024-bit next key the domain read until then with the requested length, 2048
+     * bits when the caller names none (probed 2026-12-02 on VerifyDomainDkim and on
+     * PutEmailIdentityDkimSigningAttributes).
+     */
+    private void startEasyDkim(Identity identity, String keyLength) {
+        identity.setDkimEnabled(true);
+        identity.setDkimNextSigningKeyLength(keyLength);
+        regenerateDkimTokens(identity);
+    }
+
+    /**
      * v1 VerifyDomainDkim: returns the domain identity's DKIM tokens (3), generating them if needed.
      * Tokens are stable across calls (AWS does not regenerate them). The domain is registered as a
      * pending identity if it does not exist yet, matching AWS's lenient behavior (VerifyDomainDkim
-     * starts DKIM setup for any domain).
+     * starts DKIM setup for any domain). A domain VerifyDomainIdentity registered ends up as one this
+     * call created: see {@link #startEasyDkim}.
      */
     public List<String> verifyDomainDkim(String domain, String region) {
         validateIdentityWhitespace(domain, "Domain");
@@ -651,7 +699,9 @@ public class SesIdentityService implements SesTaggable {
                 identity.setDkimEnabled(true);
                 identity.setDkimVerificationStatus("Pending");
             }
-            if (!hasDkimTokens(identity)) {
+            if (easyDkimNotStarted(identity)) {
+                startEasyDkim(identity, "RSA_2048_BIT");
+            } else if (!hasDkimTokens(identity)) {
                 regenerateDkimTokens(identity);
             }
             identityStore.put(identityKey(region, domain), identity);
@@ -689,10 +739,13 @@ public class SesIdentityService implements SesTaggable {
             LOG.infov("PutEmailIdentityDkimSigningAttributes(EXTERNAL): {0} selector={1}",
                     identityValue, signingSelector);
         } else {
+            boolean starting = easyDkimNotStarted(identity);
             identity.setDkimSigningAttributesOrigin("AWS_SES");
             // DKIM tokens are a domain concept; only (re)generate them for a domain identity.
             if ("Domain".equals(identity.getIdentityType())) {
-                if (nextKeyLength != null && !nextKeyLength.equals(identity.getDkimCurrentSigningKeyLength())) {
+                if (starting) {
+                    startEasyDkim(identity, nextKeyLength == null ? "RSA_2048_BIT" : nextKeyLength);
+                } else if (nextKeyLength != null && !nextKeyLength.equals(identity.getDkimCurrentSigningKeyLength())) {
                     identity.setDkimNextSigningKeyLength(nextKeyLength);
                     regenerateDkimTokens(identity);
                 } else if (!hasDkimTokens(identity)) {
