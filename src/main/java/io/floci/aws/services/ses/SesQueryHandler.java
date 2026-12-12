@@ -285,6 +285,7 @@ public class SesQueryHandler {
 
     private Response handleSendEmail(MultivaluedMap<String, String> params, String region) {
         accountService.requireAccountSendingEnabled(region);
+        requireMessageTagMembers(params);
         String source = getParam(params, "Source");
         List<String> toAddresses = extractMembers(params, "Destination.ToAddresses");
         List<String> ccAddresses = extractMembers(params, "Destination.CcAddresses");
@@ -295,7 +296,7 @@ public class SesQueryHandler {
         String bodyHtml = getParam(params, "Message.Body.Html.Data");
         String configurationSetName = getParam(params, "ConfigurationSetName");
         String returnPath = getParam(params, "ReturnPath");
-        List<MessageTag> emailTags = extractMessageTags(params, "Tags");
+        List<MessageTag> emailTags = readMessageTags(params, "Tags");
 
         // ListManagementOptions is a v2-only SendEmail field; the v1 Query API has no equivalent.
         String messageId = sesService.sendEmail(SendEmailRequest.builder()
@@ -319,11 +320,12 @@ public class SesQueryHandler {
 
     private Response handleSendRawEmail(MultivaluedMap<String, String> params, String region) {
         accountService.requireAccountSendingEnabled(region);
+        requireMessageTagMembers(params);
         String source = getParam(params, "Source");
         List<String> destinations = extractMembers(params, "Destinations");
         String rawMessage = getParam(params, "RawMessage.Data");
         String configurationSetName = getParam(params, "ConfigurationSetName");
-        List<MessageTag> emailTags = extractMessageTags(params, "Tags");
+        List<MessageTag> emailTags = readMessageTags(params, "Tags");
 
         String messageId = sesService.sendEmail(SendEmailRequest.builder()
                 .source(source)
@@ -646,15 +648,20 @@ public class SesQueryHandler {
         String templateArn = getParam(params, "TemplateArn");
         String templateDataRaw = getParam(params, "TemplateData");
 
+        List<String> violations = new ArrayList<>();
         if (templateName == null) {
-            throw SmithyValidationErrors.validationError(SmithyValidationErrors.notNullWithoutValue("template"));
+            violations.add(SmithyValidationErrors.notNullWithoutValue("template"));
+        }
+        addMessageTagViolations(params, "Tags", "tags", violations);
+        if (!violations.isEmpty()) {
+            throw SmithyValidationErrors.validationError(violations);
         }
         String resolvedName = sendTemplateName(templateName.isEmpty(), templateName, templateArn, region);
 
         JsonNode templateData = parseTemplateData(templateDataRaw);
         String configurationSetName = getParam(params, "ConfigurationSetName");
         String returnPath = getParam(params, "ReturnPath");
-        List<MessageTag> emailTags = extractMessageTags(params, "Tags");
+        List<MessageTag> emailTags = readMessageTags(params, "Tags");
         String messageId = sesService.sendEmail(SendEmailRequest.builder()
                 .source(source)
                 .toAddresses(toAddresses)
@@ -1582,6 +1589,16 @@ public class SesQueryHandler {
 
     // --- Helpers ---
 
+    // A single send's tag without a Name or a Value, or a skipped tag index, is a model violation
+    // (probe-confirmed on SendEmail). Its place against the account pause has not been probed.
+    private static void requireMessageTagMembers(MultivaluedMap<String, String> params) {
+        List<String> violations = new ArrayList<>();
+        addMessageTagViolations(params, "Tags", "tags", violations);
+        if (!violations.isEmpty()) {
+            throw SmithyValidationErrors.validationError(violations);
+        }
+    }
+
     // A skipped index is a tag with neither member, so it lists both (probe-confirmed).
     private static void addMessageTagViolations(MultivaluedMap<String, String> params, String prefix,
                                                 String path, List<String> violations) {
@@ -1670,15 +1687,6 @@ public class SesQueryHandler {
      * {@code .Value}) into a list of {@link MessageTag} records. Returns an empty list when
      * no members are present.
      */
-    private List<MessageTag> extractMessageTags(MultivaluedMap<String, String> params, String prefix) {
-        List<MessageTag> tags = readMessageTags(params, prefix);
-        if (hasBlankName(tags)) {
-            throw new AwsException("InvalidParameterValue",
-                    "The tag name must be specified.", 400);
-        }
-        return tags;
-    }
-
     private List<MessageTag> readMessageTags(MultivaluedMap<String, String> params, String prefix) {
         List<MessageTag> tags = new ArrayList<>();
         for (int i = 1; ; i++) {
