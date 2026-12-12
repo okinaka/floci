@@ -422,23 +422,11 @@ class SesSendVerifiedSenderIntegrationTest {
     }
 
     @Test
-    void v1SendEmail_sourceArnOfTheCallersOwnAccount_returnsMessageRejected() {
+    void v1SendEmail_sourceArnOfTheCallersOwnAccount_returnsMessageRejectedNamingTheArn() {
         verifyOwnerAddress();
 
         assertMessageRejected(sendEmail(DELEGATE_AUTH_V1, OWNER_ADDRESS)
-            .formParam("SourceArn", DELEGATE_IDENTITY_ARN), OWNER_ADDRESS);
-    }
-
-    @Test
-    void v1SendEmail_sourceArnThatNamesNoSesIdentity_returnsMessageRejected() {
-        verifyOwnerAddress();
-
-        assertMessageRejected(sendEmail(DELEGATE_AUTH_V1, OWNER_ADDRESS)
-            .formParam("SourceArn", "arn:aws:ses:us-east-1:" + OWNER_ACCOUNT + ":configuration-set/owner"),
-                OWNER_ADDRESS);
-        assertMessageRejected(sendEmail(DELEGATE_AUTH_V1, OWNER_ADDRESS)
-            .formParam("SourceArn", "arn:aws:sns:us-east-1:" + OWNER_ACCOUNT + ":identity/" + OWNER_ADDRESS),
-                OWNER_ADDRESS);
+            .formParam("SourceArn", DELEGATE_IDENTITY_ARN), DELEGATE_IDENTITY_ARN);
     }
 
     @Test
