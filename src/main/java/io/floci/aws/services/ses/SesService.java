@@ -297,7 +297,7 @@ public class SesService {
         // then a missing stored template (probe-confirmed), so the content is resolved last.
         requireSource(request);
         SesAddressSyntax.requireEnvelope(request);
-        String effectiveConfigSet = validateEnvelope(request);
+        String effectiveConfigSet = validateSingleSendEnvelope(request);
         SesAddressLength.requireEnvelope(request);
         if (request.content() instanceof EmailContent.Template template) {
             SesTemplateService.requireSendTemplateName(template.templateName());
@@ -400,6 +400,19 @@ public class SesService {
         String effectiveConfigSet = resolveDefaultConfigurationSet(request.configurationSetName(), source,
                 request.region());
         configSetService.validateForSending(effectiveConfigSet, request.region());
+        return effectiveConfigSet;
+    }
+
+    // A single send checks its message tags between the configuration set's existence and its
+    // pause (probe-confirmed on v1 and v2). A bulk entry keeps validateEnvelope: AWS answers a bulk
+    // send's unverified sender ahead of a bad tag, and its tag check has not been probed past that.
+    private String validateSingleSendEnvelope(SendEmailRequest request) {
+        requireRecipients(request);
+        String effectiveConfigSet = resolveDefaultConfigurationSet(request.configurationSetName(),
+                request.source(), request.region());
+        configSetService.requireExistsForSending(effectiveConfigSet, request.region());
+        SesMessageTags.require(request.emailTags());
+        configSetService.requireSendingNotPaused(effectiveConfigSet, request.region());
         return effectiveConfigSet;
     }
 
@@ -568,13 +581,22 @@ public class SesService {
         // X-SES-CONFIGURATION-SET header on the message itself; the request field wins.
         String requestedConfigSet = firstNonBlank(request.configurationSetName(), headers.configurationSet());
         String effectiveConfigSet = resolveDefaultConfigurationSet(requestedConfigSet, source, region);
-        configSetService.validateForSending(effectiveConfigSet, region);
+        configSetService.requireExistsForSending(effectiveConfigSet, region);
         // Message tags work differently: AWS uses only the request field's tags when both are
         // present and does not join the two sets, so the header tags apply only when no tag was
         // passed as a parameter.
-        List<MessageTag> effectiveTags = (request.emailTags() == null || request.emailTags().isEmpty())
-                ? headers.messageTags()
-                : request.emailTags();
+        boolean tagsFromHeader = request.emailTags() == null || request.emailTags().isEmpty();
+        List<MessageTag> effectiveTags = tagsFromHeader ? headers.messageTags() : request.emailTags();
+        // The tags are checked between the configuration set's existence and its pause, whichever
+        // of the two places they came from, and header tags that the request's tags replace are not
+        // checked (probe-confirmed). Where AWS reports a malformed header among the other checks,
+        // and whether it does when the request's tags replace it, has not been probed.
+        if (tagsFromHeader && SesRawMessage.hasMalformedMessageTags(parsed.message())) {
+            throw new AwsException("InvalidParameterValue",
+                    "Invalid header format: " + SesRawMessage.HEADER_MESSAGE_TAGS, 400);
+        }
+        SesMessageTags.require(effectiveTags);
+        configSetService.requireSendingNotPaused(effectiveConfigSet, region);
         String effectiveSource = !request.hasSource() && !headers.from().isBlank()
                 ? headers.from()
                 : source;
