@@ -9,8 +9,11 @@ import org.junit.jupiter.api.TestMethodOrder;
 import static io.floci.aws.services.ses.SesV2Requests.AUTH;
 import static io.floci.aws.services.ses.SesV2Requests.v2;
 import static io.restassured.RestAssured.given;
+import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 
 @QuarkusTest
@@ -28,11 +31,13 @@ class SesIdentityAttributesV2IntegrationTest {
             .post("/v2/email/identities")
         .then()
             .statusCode(200)
-            .body("DkimAttributes.SigningHostedZone", equalTo("dkim.amazonses.com"));
+            .body("DkimAttributes.SigningHostedZone", equalTo("dkim.amazonses.com"))
+            .body("$", not(hasKey("VerificationInfo")));
 
         // With no MAIL FROM domain configured, AWS keeps the MailFromAttributes
         // block carrying only BehaviorOnMxFailure and omits the inner
-        // MailFromDomain / MailFromDomainStatus fields.
+        // MailFromDomain / MailFromDomainStatus fields. VerificationInfo is present and
+        // empty while AWS has not yet checked the domain's DNS records.
         given()
             .header("Authorization", AUTH)
         .when()
@@ -42,7 +47,9 @@ class SesIdentityAttributesV2IntegrationTest {
             .body("DkimAttributes.SigningHostedZone", equalTo("dkim.amazonses.com"))
             .body("MailFromAttributes.BehaviorOnMxFailure", equalTo("USE_DEFAULT_VALUE"))
             .body("MailFromAttributes.MailFromDomain", nullValue())
-            .body("MailFromAttributes.MailFromDomainStatus", nullValue());
+            .body("MailFromAttributes.MailFromDomainStatus", nullValue())
+            .body("VerificationStatus", equalTo("PENDING"))
+            .body("VerificationInfo", anEmptyMap());
     }
 
     @Test

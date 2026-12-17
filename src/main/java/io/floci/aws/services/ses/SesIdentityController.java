@@ -519,6 +519,9 @@ public class SesIdentityController {
             tagNode.put("Value", t.value());
             tags.add(tagNode);
         }
+        // Always present on AWS, empty until a DNS check has run. Floci runs none, so it has no
+        // check time, error type or SOA record to report.
+        result.putObject("VerificationInfo");
 
         return result;
     }

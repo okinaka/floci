@@ -9,6 +9,7 @@ import org.junit.jupiter.api.TestMethodOrder;
 import static io.floci.aws.services.ses.SesV2Requests.AUTH;
 import static io.floci.aws.services.ses.SesV2Requests.v2;
 import static io.restassured.RestAssured.given;
+import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.notNullValue;
@@ -79,7 +80,9 @@ class SesSendCustomVerificationEmailV2IntegrationTest {
     void send_registersRecipientAsIdentity() {
         // The recipient is registered (pending) as part of the send, so GetEmailIdentity finds it.
         given().header("Authorization", AUTH)
-        .when().get("/v2/email/identities/" + RECIPIENT).then().statusCode(200);
+        .when().get("/v2/email/identities/" + RECIPIENT).then().statusCode(200)
+                .body("VerificationStatus", equalTo("PENDING"))
+                .body("VerificationInfo", anEmptyMap());
     }
 
     @Test
