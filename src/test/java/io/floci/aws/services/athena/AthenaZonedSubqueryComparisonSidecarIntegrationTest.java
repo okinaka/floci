@@ -129,6 +129,29 @@ class AthenaZonedSubqueryComparisonSidecarIntegrationTest {
                 values(results).subList(1, 3));
     }
 
+    /** DuckDB refuses a subquery in the body of a lambda, which is where a macro would otherwise copy the value. */
+    @Test
+    void aScalarSubqueryTakesAZonedDefault() {
+        ResultSet results = results("SELECT lag((SELECT x), 1, y) OVER (ORDER BY k) AS correlated, "
+                + "lag((SELECT " + NEW_YEAR_IN_UTC + "), 1, y) OVER (ORDER BY k) AS uncorrelated, "
+                + "lag(x, 1, (SELECT y)) OVER (ORDER BY k) AS a_default FROM (SELECT k, " + TOKYO + " AS x, "
+                + NEW_YEAR_IN_NEW_YORK + " AS y FROM " + TWO_ROWS + ") ORDER BY k");
+
+        assertEquals(List.of(List.of("2026-01-01 14:00:00.000 Asia/Tokyo", "2026-01-01 05:00:00.000 UTC",
+                        "2026-01-01 14:00:00.000 Asia/Tokyo"),
+                List.of("2026-12-03 05:07:08.946 Asia/Tokyo", "2026-01-01 00:00:00.000 UTC",
+                        "2026-12-03 05:07:08.946 Asia/Tokyo")), values(results).subList(1, 3));
+    }
+
+    @Test
+    void aLineCommentThatEndsADefaultOrARowsFieldHidesNothing() {
+        ResultSet results = results("SELECT lag(i, 1, 0 -- fallback\n) OVER (ORDER BY k) AS a_default, "
+                + "(x -- instant\n, k -- number\n) IN (SELECT " + NEW_YORK + ", 1) AS a_row "
+                + "FROM (SELECT k, i, " + TOKYO + " AS x FROM " + TWO_ROWS + ") ORDER BY k");
+
+        assertEquals(List.of(List.of("0", "true"), List.of("10", "false")), values(results).subList(1, 3));
+    }
+
     @Test
     void anAggregateTakesADefaultThatIsAnAggregate() {
         ResultSet results = results("SELECT lag(max(x), 1, min(y)) OVER (ORDER BY k) AS zoned, "
