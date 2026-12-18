@@ -55,7 +55,13 @@ import java.util.regex.Pattern;
  * {@code floci_date_part}, {@code floci_date_trunc} and {@code floci_varchar} are {@code date_part},
  * {@code date_trunc} and the cast to {@code VARCHAR} for a value of a zoned type, read on the zone's clock, and
  * DuckDB's own for any other value. {@code to_iso8601} and {@code with_timezone} refuse an argument of a type
- * Trino has no such function for, which DuckDB would otherwise cast. DuckDB keeps
+ * Trino has no such function for, which DuckDB would otherwise cast. {@code date_diff} is a macro over
+ * DuckDB's {@code date_sub}, which counts the whole units between two values as Trino does, where DuckDB's own
+ * {@code date_diff}, which the macro hides (still reachable as {@code system.main.date_diff}), counts the
+ * unit boundaries between them. Trino cuts a timestamp to milliseconds before it counts, whatever its precision,
+ * so the macro does too ({@code floci_millis}), on each value in the type the two share, which a {@code CASE} of
+ * both gives it: an untyped NULL or a text beside a date is then a date, as {@code date_sub} alone would read
+ * it. Two dates are refused a unit shorter than a day, as on Trino. DuckDB keeps
  * macros and views apart, so a Glue table named like one of them still gets its view.
  *
  * <p>{@link #translate} rewrites, outside string literals, quoted identifiers and comments:
@@ -109,6 +115,8 @@ final class TrinoSqlCompatibility {
     private static final String NAMED_ZONE_OFFSET = "CAST(epoch(" + DUCKDB_TIMEZONE
             + "(CASE WHEN floci_offset_seconds(z) IS NULL THEN z ELSE 'UTC' END, i)) - epoch(" + DUCKDB_TIMEZONE
             + "('UTC', i)) AS BIGINT)";
+
+    private static final String UNITS_SHORTER_THAN_A_DAY = "'hour', 'minute', 'second', 'millisecond'";
 
     static final String FUNCTION_MACROS = String.join("\n",
             "SET TimeZone = 'UTC';",
@@ -202,6 +210,13 @@ final class TrinoSqlCompatibility {
                     + " ELSE error('FUNCTION_NOT_FOUND: Unexpected parameters (' || lower(typeof(t))"
                     + " || ') for function to_iso8601. Expected: to_iso8601(date),"
                     + " to_iso8601(timestamp(p) with time zone), to_iso8601(timestamp(p))') END;",
+            "CREATE OR REPLACE MACRO floci_millis(t) AS CASE WHEN typeof(t) IN ('DATE', 'TIME') THEN t"
+                    + " ELSE t - to_microseconds(microsecond(t) % 1000) END;",
+            "CREATE OR REPLACE MACRO date_diff(p, a, b) AS CASE WHEN typeof(a) = 'DATE' AND typeof(b) = 'DATE'"
+                    + " AND lower(p) IN (" + UNITS_SHORTER_THAN_A_DAY + ") AND a IS NOT NULL AND b IS NOT NULL"
+                    + " THEN error('INVALID_FUNCTION_ARGUMENT: ''' || lower(p) || ''' is not a valid DATE field')"
+                    + " ELSE date_sub(p, floci_millis(CASE WHEN FALSE THEN b ELSE a END),"
+                    + " floci_millis(CASE WHEN FALSE THEN a ELSE b END)) END;",
             "");
 
     private static final List<String> CAST_FUNCTIONS = List.of("TRY_CAST", "CAST");
