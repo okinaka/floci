@@ -127,6 +127,18 @@ class TrinoSqlZonedComparisonTest {
                         + "FROM (SELECT " + ZONE + " FROM t)"));
     }
 
+    /** A line comment runs to the end of its line, so no parenthesis that closes a call is written after one. */
+    @Test
+    void aCommentThatEndsAnArgumentStaysBehindTheCallThatTakesIt() {
+        assertEquals("SELECT lag(i -- value\n, 1, floci_default(i, 0) -- fallback\n) OVER w, "
+                        + "(floci_instant(z) -- instant\n, floci_instant(n) /* number */) IN (SELECT b, n FROM u), "
+                        + "ROW(floci_instant(z), floci_instant(n) -- number\n) IN (SELECT b, n FROM u) "
+                        + "FROM (SELECT " + ZONED + " FROM t)",
+                translate("SELECT lag(i -- value\n, 1, 0 -- fallback\n) OVER w, "
+                        + "(z -- instant\n, n /* number */) IN (SELECT b, n FROM u), "
+                        + "ROW(z, n -- number\n) IN (SELECT b, n FROM u) FROM (SELECT " + ZONE + " FROM t)"));
+    }
+
     @Test
     void aLagOrALeadWithoutADefaultStaysAsWritten() {
         for (String call : List.of("lag(z) OVER w", "lead(z, 2) OVER w", "my_lag(z, 1, d)", "s.lag(z, 1, d)",

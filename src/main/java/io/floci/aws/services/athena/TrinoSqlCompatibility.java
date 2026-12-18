@@ -11,7 +11,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.function.IntFunction;
 import java.util.function.IntPredicate;
@@ -246,8 +245,8 @@ final class TrinoSqlCompatibility {
             "CREATE OR REPLACE MACRO floci_instant(t) AS " + let("floci_t", "t", "floci_instant_of(floci_t)") + ";",
             "CREATE OR REPLACE MACRO floci_default_of" + byZonedType("v, d", "d",
                     "CASE WHEN FALSE THEN v ELSE CAST(d AS TIMESTAMP WITH TIME ZONE) END") + ";",
-            "CREATE OR REPLACE MACRO floci_default(v, d) AS " + let("floci_d", "d", "floci_default_of(v, floci_d)")
-                    + ";",
+            "CREATE OR REPLACE MACRO floci_default(v, d) AS list_transform(list_zip([v], [d]), lambda floci_p:"
+                    + " floci_default_of(floci_p[1], floci_p[2]))[1];",
             "CREATE OR REPLACE MACRO floci_at_timezone(t, z) AS " + let("floci_t", "t", "CASE"
                     + " WHEN typeof(floci_t) IN ('TIME', 'TIME WITH TIME ZONE')"
                     + " THEN error('NOT_SUPPORTED: AT TIME ZONE is not bridged for a time value')"
@@ -932,19 +931,33 @@ final class TrinoSqlCompatibility {
 
     /**
      * What the parentheses of a {@code lag} or {@code lead} call with a default hold, with the default as the
-     * {@code floci_default} macro gives it; null for a call without one. DuckDB casts the default to the type of the value, and floci-duck has no cast to a zone's type from
-     * DuckDB's zoned type or from another zone's. A {@code CASE} takes a zone's type when one of its branches has
-     * it, so the macro gives a zoned default as the branch that is taken of a {@code CASE} whose other branch is
-     * the value. It picks that by the type of the default alone, and gives any other default as it is: DuckDB
-     * casts a number or a text to the value's type where a {@code CASE} would refuse to mix the two.
+     * {@code floci_default} macro gives it; null for a call without one. DuckDB casts the default to the type of
+     * the value, and floci-duck has no cast to a zone's type from DuckDB's zoned type or from another zone's. A
+     * {@code CASE} takes a zone's type when one of its branches has it, so the macro gives a zoned default as the
+     * branch that is taken of a {@code CASE} whose other branch is the value. It picks that by the type of the
+     * default alone, and gives any other default as it is: DuckDB casts a number or a text to the value's type
+     * where a {@code CASE} would refuse to mix the two.
+     *
+     * <p>The macro binds the value and the default as one pair, in the list a lambda reads and not in its body,
+     * where DuckDB refuses a subquery; the pair's fields keep their types, a zone's included. The value is
+     * written a second time without its comments, and the default's stay behind the call, so a line comment
+     * that ends either one hides no parenthesis.
      */
     private static String neighbourDefault(String inner) {
         List<String> arguments = splitTopLevel(inner, true).stream().map(TrinoSqlCompatibility::withZonedReads).toList();
         if (arguments.size() != 3) {
             return null;
         }
-        return arguments.get(0) + "," + arguments.get(1) + ", floci_default(" + arguments.get(0).strip()
-                + ", " + arguments.get(2).strip() + ")";
+        String fallback = arguments.get(2).stripLeading();
+        int end = valueEnd(fallback);
+        return arguments.get(0) + "," + arguments.get(1) + ", floci_default(" + withoutComments(arguments.get(0)).strip()
+                + ", " + fallback.substring(0, end) + ")" + fallback.substring(end);
+    }
+
+    /** Index just past the last word, literal or other character of {@code text}: only space and comments follow. */
+    private static int valueEnd(String text) {
+        List<Span> tokens = tokens(text, text.length());
+        return tokens.isEmpty() ? 0 : tokens.getLast().end();
     }
 
     /**
@@ -1052,12 +1065,11 @@ final class TrinoSqlCompatibility {
     }
 
     /**
-     * {@code operand} as the {@code floci_instant} macro gives it, a row field by field; null for a {@code NULL},
-     * which stays as written.
+     * {@code operand}, which ends with its last character, as the {@code floci_instant} macro gives it, a row
+     * field by field; null for a {@code NULL}, which stays as written.
      */
     private static String instantOf(String operand) {
-        String value = withoutComments(operand).strip();
-        if (NULL.equalsIgnoreCase(withoutEnclosingParentheses(value))) {
+        if (NULL.equalsIgnoreCase(withoutEnclosingParentheses(withoutComments(operand)))) {
             return null;
         }
         boolean call = callClose(operand, 0, ROW) == operand.length() - 1;
@@ -1066,12 +1078,21 @@ final class TrinoSqlCompatibility {
                 && !opensSubquery(operand, 0)) {
             List<String> fields = splitTopLevel(operand.substring(open + 1, operand.length() - 1), true);
             if (call || fields.size() > 1) {
-                return operand.substring(0, open + 1) + fields.stream().map(String::strip)
-                        .map(field -> Objects.requireNonNullElse(instantOf(field), field))
-                        .collect(Collectors.joining(", ")) + ")";
+                return operand.substring(0, open + 1) + fields.stream().map(String::stripLeading)
+                        .map(TrinoSqlCompatibility::fieldInstant).collect(Collectors.joining(", ")) + ")";
             }
         }
         return "floci_instant(" + operand + ")";
+    }
+
+    /**
+     * A row's {@code field} as {@link #instantOf} gives it, with the space and comments that end it left behind
+     * the call, so a line comment there hides no parenthesis.
+     */
+    private static String fieldInstant(String field) {
+        int end = valueEnd(field);
+        String instant = instantOf(field.substring(0, end));
+        return (instant == null ? field.substring(0, end) : instant) + field.substring(end);
     }
 
     /**
