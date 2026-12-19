@@ -129,6 +129,48 @@ class AthenaZonedSubqueryComparisonSidecarIntegrationTest {
                 values(results).subList(1, 3));
     }
 
+    /** A value of one of several zones, or of a computed one, has no zone's type and is carried with its zone. */
+    @Test
+    void aValueThatMixesZonesIsComparedByInstant() {
+        String perRow = "CASE k WHEN 1 THEN ts AT TIME ZONE 'Asia/Tokyo' ELSE ts AT TIME ZONE 'America/New_York' END";
+        ResultSet results = results("SELECT " + perRow + " IN (SELECT " + NEW_YORK + ") AS a_case, "
+                + "ts AT TIME ZONE zone >= ALL (SELECT " + NEW_YORK + ") AS computed "
+                + "FROM (SELECT k, TIMESTAMP '2026-12-02 20:07:08.946' AS ts, "
+                + "CASE k WHEN 1 THEN 'Asia/Tokyo' ELSE 'America/New_York' END AS zone FROM " + TWO_ROWS + ") ORDER BY k");
+
+        assertEquals(List.of(List.of("true", "true"), List.of("true", "true")),
+                values(results).subList(1, 3));
+    }
+
+    /** Both sides of a comparison of rows are read alike, so a row equals the one it is written like. */
+    @Test
+    void aRowWithAValueThatMixesZonesEqualsItself() {
+        String row = "(ts AT TIME ZONE zone, 1)";
+        assertEquals(List.of("true", "true", "true", "true"), values(results("SELECT " + row + " IN (" + row + ", ("
+                + "ts, 2)), " + row + " BETWEEN " + row + " AND " + row + ", " + row + " IS NOT DISTINCT FROM " + row
+                + ", ROW /* ( */ (n, 1) IN (SELECT 1, 1) FROM (SELECT TIMESTAMP '2026-12-02 20:07:08.946' AS ts, "
+                + "'Asia/Tokyo' AS zone, 1 AS n, " + TOKYO + " AS x)")).get(1));
+    }
+
+    /** The zones of a value and a default that AT TIME ZONE moves are both seen, so each is read in its own. */
+    @Test
+    void aValueOrADefaultThatMixesZonesIsReadInItsOwn() {
+        String perRow = "CASE k WHEN 1 THEN ts AT TIME ZONE 'Asia/Tokyo' ELSE ts AT TIME ZONE 'America/New_York' END";
+        ResultSet results = results("SELECT hour(lag(" + perRow + ", 1, y) OVER (ORDER BY k)) AS a_value, "
+                + "hour(lag(x, 1, ts AT TIME ZONE zone) OVER (ORDER BY k)) AS a_default, "
+                + "hour(lead(" + perRow + ", 1, " + perRow + ") OVER (ORDER BY k)) AS both "
+                + "FROM (SELECT k, " + TOKYO + " AS x, " + NEW_YEAR_IN_NEW_YORK + " AS y, "
+                + "TIMESTAMP '2026-12-02 20:07:08.946' AS ts, 'America/New_York' AS zone FROM " + TWO_ROWS + ") ORDER BY k");
+
+        assertEquals(List.of(List.of("0", "15", "15"), List.of("5", "5", "15")), values(results).subList(1, 3));
+    }
+
+    @Test
+    void aSumThatKeepsTheZoneIsComparedByInstant() {
+        assertEquals(List.of("true", "true"), values(results("SELECT x - INTERVAL '1' DAY IN (SELECT " + EARLIER + "), "
+                + "x + INTERVAL '1' MONTH > ALL (SELECT " + NEW_YORK + ") FROM (SELECT " + TOKYO + " AS x)")).get(1));
+    }
+
     /** DuckDB refuses a subquery in the body of a lambda, which is where a macro would otherwise copy the value. */
     @Test
     void aScalarSubqueryTakesAZonedDefault() {

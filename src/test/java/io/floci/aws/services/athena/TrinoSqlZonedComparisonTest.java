@@ -71,6 +71,25 @@ class TrinoSqlZonedComparisonTest {
     }
 
     @Test
+    void aSumThatKeepsTheZoneIsGivenAsItsInstant() {
+        assertEquals("SELECT floci_instant(floci_plus(z, -INTERVAL '1' DAY)) IN (SELECT b FROM u), "
+                        + "floci_instant(floci_plus_months(z, INTERVAL '1' MONTH)) > ALL (SELECT b FROM u) "
+                        + "FROM (SELECT " + ZONED + " FROM t)",
+                translate("SELECT z - INTERVAL '1' DAY IN (SELECT b FROM u), "
+                        + "z + INTERVAL '1' MONTH > ALL (SELECT b FROM u) FROM (SELECT " + ZONE + " FROM t)"));
+    }
+
+    /** A value of a computed zone is carried with its zone, and a comparison takes its instant. */
+    @Test
+    void aValueThatCarriesItsZoneIsGivenAsItsInstant() {
+        String rest = " FROM (SELECT " + ZONE + " FROM t)";
+
+        assertEquals("SELECT floci_instant(floci_zoned_instant(floci_zoned_at(ts, zone))) IN (SELECT b FROM u)"
+                        + rest.replace(ZONE, ZONED),
+                translate("SELECT ts AT TIME ZONE zone IN (SELECT b FROM u)" + rest));
+    }
+
+    @Test
     void aRowIsGivenFieldByField() {
         assertEquals("SELECT (floci_instant(z), floci_instant(n)) IN (SELECT b, n FROM u), "
                         + "ROW(floci_instant(z), floci_instant(f(n, 1))) NOT IN (SELECT b, n FROM u), "
@@ -80,12 +99,12 @@ class TrinoSqlZonedComparisonTest {
                         + "row (z, NULL, (a, b)) = ANY (SELECT b, n, r FROM u) FROM (SELECT " + ZONE + " FROM t)"));
     }
 
-    /** Each of these runs as written: a value list, a NULL, a literal, and a sum, whose type is DuckDB's own. */
+    /** Each of these runs as written: a value list, a NULL, a literal, and a sum that keeps no zone. */
     @Test
     void whatNeedsNoInstantStaysAsWritten() {
         for (String comparison : List.of("z IN (a, b)", "z IN ('a')", "NULL IN (SELECT b FROM u)",
                 "(NULL) NOT IN (SELECT b FROM u)", "5 IN (SELECT b FROM u)", "'a' = ANY (SELECT b FROM u)",
-                "z - INTERVAL '1' DAY IN (SELECT b FROM u)", "n + 1 > ALL (SELECT b FROM u)",
+                "z - n IN (SELECT b FROM u)", "n + 1 > ALL (SELECT b FROM u)",
                 "a || b IN (SELECT b FROM u)", "z = any_value(b)", "EXISTS (SELECT b FROM u)",
                 "'z IN (SELECT b FROM u)'", "\"in\" (SELECT 1)", "1 /* z IN (SELECT b FROM u) */")) {
             String rest = " FROM (SELECT " + ZONE + " FROM t)";
@@ -137,6 +156,15 @@ class TrinoSqlZonedComparisonTest {
                 translate("SELECT lag(i -- value\n, 1, 0 -- fallback\n) OVER w, "
                         + "(z -- instant\n, n /* number */) IN (SELECT b, n FROM u), "
                         + "ROW(z, n -- number\n) IN (SELECT b, n FROM u) FROM (SELECT " + ZONE + " FROM t)"));
+    }
+
+    @Test
+    void aCommentBeforeTheFieldsOfARowHidesNoParenthesis() {
+        for (String comment : List.of(" /* ( */ ", " /* (,) */ ", " -- (\n ")) {
+            assertEquals("SELECT ROW" + comment + "(floci_instant(z), floci_instant(n)) IN (SELECT b, n FROM u) "
+                            + "FROM (SELECT " + ZONED + " FROM t)",
+                    translate("SELECT ROW" + comment + "(z, n) IN (SELECT b, n FROM u) FROM (SELECT " + ZONE + " FROM t)"));
+        }
     }
 
     @Test

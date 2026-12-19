@@ -377,6 +377,7 @@ final class TrinoSqlCompatibility {
     private static final List<String> AT_TIME_ZONE = List.of("AT", "TIME", "ZONE");
     private static final String AT_TIMEZONE = "AT_TIMEZONE";
     private static final String FLOCI_ZONED_TIME = "FLOCI_ZONED_TIME";
+    private static final String FLOCI_ZONED = "FLOCI_ZONED";
     /** The functions whose value is one of their arguments, which DuckDB gives the type of all of them. */
     private static final Set<String> MERGING_CALLS = Set.of("COALESCE", "IF", "GREATEST", "LEAST");
     private static final Set<String> QUERY_KEYWORDS = Set.of("SELECT", "WITH", "VALUES", "TABLE");
@@ -931,7 +932,8 @@ final class TrinoSqlCompatibility {
 
     /**
      * What the parentheses of a {@code lag} or {@code lead} call with a default hold, with the default as the
-     * {@code floci_default} macro gives it; null for a call without one. DuckDB casts the default to the type of
+     * {@code floci_default} macro gives it; null for a call without one, and for one whose value and default carry
+     * their zones already (see {@link #withMixedZonesPaired}). DuckDB casts the default to the type of
      * the value, and floci-duck has no cast to a zone's type from DuckDB's zoned type or from another zone's. A
      * {@code CASE} takes a zone's type when one of its branches has it, so the macro gives a zoned default as the
      * branch that is taken of a {@code CASE} whose other branch is the value. It picks that by the type of the
@@ -945,7 +947,7 @@ final class TrinoSqlCompatibility {
      */
     private static String neighbourDefault(String inner) {
         List<String> arguments = splitTopLevel(inner, true).stream().map(TrinoSqlCompatibility::withZonedReads).toList();
-        if (arguments.size() != 3) {
+        if (arguments.size() != 3 || callClose(arguments.get(2).strip(), 0, FLOCI_ZONED) >= 0) {
             return null;
         }
         String fallback = arguments.get(2).stripLeading();
@@ -973,8 +975,8 @@ final class TrinoSqlCompatibility {
      *
      * <p>A row is compared field by field, so each of its fields is given so. Left as written: a list of values,
      * which DuckDB compares one by one; a {@code NULL}, which has no type for the macro to pick by; and a left
-     * side that is more than one value (see {@link #operandBefore}), since a sum or a difference of a zoned value
-     * already has DuckDB's zoned type.
+     * side that is more than one value (see {@link #operandBefore}), since any sum or difference of a zoned value
+     * that {@link #withZonedIntervals} made no call of has DuckDB's zoned type already.
      */
     private static String withInstantComparisons(String sql) {
         String text = sql;
@@ -1073,7 +1075,7 @@ final class TrinoSqlCompatibility {
             return null;
         }
         boolean call = callClose(operand, 0, ROW) == operand.length() - 1;
-        int open = call ? operand.indexOf('(', ROW.length()) : 0;
+        int open = call ? skipSpaceAndComments(operand, ROW.length()) : 0;
         if (call || operand.startsWith("(") && matchingParen(operand, 0) == operand.length() - 1
                 && !opensSubquery(operand, 0)) {
             List<String> fields = splitTopLevel(operand.substring(open + 1, operand.length() - 1), true);
