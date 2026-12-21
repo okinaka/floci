@@ -77,6 +77,9 @@ public class AthenaService {
      */
     private static final Pattern DUCKDB_TIMESTAMP = Pattern.compile(
             "(\\d{4,}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2})(?:\\.(\\d+))?");
+    /** The type {@link TrinoZonedTranslator} gives a value that carries its own zone, and the text DuckDB writes it as. */
+    private static final String ZONED_VALUE_TYPE = "STRUCT(i TIMESTAMP WITH TIME ZONE, z VARCHAR)";
+    private static final Pattern ZONED_VALUE = Pattern.compile("\\{'i': '([^']+)', 'z': '?([^']+?)'?\\}");
     private static final String DUCKDB_UTC_OFFSET = "+00";
     private static final DateTimeFormatter DUCKDB_SECONDS = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss");
     public static final String DEFAULT_CATALOG = "AwsDataCatalog";
@@ -1530,7 +1533,7 @@ public class AthenaService {
     }
 
     static String athenaType(String duckType) {
-        if (ZonedTimestampTypes.zoneOf(duckType.trim()) != null) {
+        if (ZONED_VALUE_TYPE.equals(duckType.trim()) || ZonedTimestampTypes.zoneOf(duckType.trim()) != null) {
             return "timestamp with time zone";
         }
         String type = duckType.toUpperCase(Locale.ROOT).trim();
@@ -1717,6 +1720,11 @@ public class AthenaService {
      * the time is moved to it here. A column whose type carries none (null) is shown in UTC.
      */
     static String athenaTimestampWithTimeZone(String value, ZoneId zone) {
+        Matcher zonedValue = value == null ? null : ZONED_VALUE.matcher(value);
+        if (zonedValue != null && zonedValue.matches()) {
+            return athenaTimestampWithTimeZone(zonedValue.group(1),
+                    displayZone(ZonedTimestampTypes.aliasFor(TrinoSqlCompatibility.canonicalZone(zonedValue.group(2)))));
+        }
         if (value == null || !value.endsWith(DUCKDB_UTC_OFFSET)) {
             return value;
         }

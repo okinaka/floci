@@ -11,6 +11,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.IntFunction;
 import java.util.function.IntPredicate;
@@ -272,6 +273,22 @@ final class TrinoSqlCompatibility {
                     "CASE WHEN struct_extract(struct_extract(floci_v, 'v'), 'i')"
                     + " = struct_extract(struct_extract(floci_v, 'w'), 'i') THEN NULL"
                     + " ELSE struct_extract(floci_v, 'v') END") + ";",
+            "CREATE OR REPLACE MACRO floci_zoned_with(t, z) AS " + let("floci_v", "struct_pack(t := t, z := z)",
+                    let("floci_i", "with_timezone(struct_extract(floci_v, 't'), struct_extract(floci_v, 'z'))",
+                            "CASE WHEN floci_i IS NULL THEN NULL ELSE struct_pack(i := floci_i,"
+                                    + " z := struct_extract(floci_v, 'z')) END")) + ";",
+            "CREATE OR REPLACE MACRO floci_zoned_iso(s) AS " + let("floci_s", "s", "CASE WHEN floci_s IS NULL THEN NULL"
+                    + " ELSE struct_pack(i := from_iso8601_timestamp(floci_s), z := floci_iso8601_zone(floci_s)) END") + ";",
+            "CREATE OR REPLACE MACRO floci_zoned_part(p, v) AS " + let("floci_v", "v",
+                    "floci_zone_part(p, struct_extract(floci_v, 'i'), struct_extract(floci_v, 'z'))") + ";",
+            "CREATE OR REPLACE MACRO floci_zoned_date(v) AS " + let("floci_v", "v", "CAST(CAST(floci_zone_time("
+                    + "struct_extract(floci_v, 'i'), struct_extract(floci_v, 'z')) AS TIMESTAMP) AS DATE)") + ";",
+            "CREATE OR REPLACE MACRO floci_zoned_text(v) AS " + let("floci_v", "v",
+                    "floci_zone_text(struct_extract(floci_v, 'i'), struct_extract(floci_v, 'z'))") + ";",
+            "CREATE OR REPLACE MACRO floci_zoned_date_diff(p, a, b) AS CASE WHEN lower(p) IN (" + ELAPSED_UNITS + ")"
+                    + " THEN date_sub(p, struct_extract(a, 'i'), struct_extract(b, 'i')) ELSE date_sub(p, floci_zone_time("
+                    + "struct_extract(a, 'i'), struct_extract(a, 'z')), floci_zone_time(struct_extract(b, 'i'),"
+                    + " struct_extract(a, 'z'))) END;",
             "CREATE OR REPLACE MACRO floci_zoned_greatest(l) AS " + furthest(">") + ";",
             "CREATE OR REPLACE MACRO floci_zoned_least(l) AS " + furthest("<") + ";",
             "CREATE OR REPLACE MACRO to_iso8601(t) AS " + let("floci_v", "t", "CASE"
@@ -485,6 +502,11 @@ final class TrinoSqlCompatibility {
         if (sql == null) {
             return null;
         }
+        Optional<String> zonedByValue = TrinoZonedTranslator.translate(sql);
+        if (zonedByValue.isPresent()) {
+            String read = withIsoWeekdays(zonedByValue.get());
+            return translateSyntax(TrinoCastTranslator.translate(read).orElse(read));
+        }
         Set<String> zones = new HashSet<>();
         String written = withZoneTypes(withIsoWeekdays(sql), zones);
         Set<String> moved = new HashSet<>(zones);
@@ -503,7 +525,8 @@ final class TrinoSqlCompatibility {
             // and date_diff alone counts differently.
             read = withZonedDateDiffs(typed);
         }
-        return translateSyntax(withZonedToIso8601(read, false));
+        String zoned = withZonedToIso8601(read, false);
+        return translateSyntax(TrinoCastTranslator.translate(zoned).orElse(zoned));
     }
 
     /** How many of {@code zones} have a type of their own, which is every one but UTC. */
@@ -2355,7 +2378,7 @@ final class TrinoSqlCompatibility {
      * {@code Etc/GMT-9} among them, the last with the sign reversed. Any other name is as the zone
      * database spells it, and as written when this JVM does not know it.
      */
-    private static String canonicalZone(String zone) {
+    static String canonicalZone(String zone) {
         String upper = zone.toUpperCase(Locale.ROOT);
         if (UTC_NAMES.contains(upper)) {
             return UTC;
