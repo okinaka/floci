@@ -142,7 +142,9 @@ class SesV2IntegrationTest {
             .body("VerificationStatus", equalTo("SUCCESS"))
             .body("DkimAttributes.SigningEnabled", equalTo(true))
             .body("DkimAttributes.Status", equalTo("SUCCESS"))
-            .body("DkimAttributes.Tokens", not(empty()));
+            .body("DkimAttributes.Tokens", not(empty()))
+            // AWS reports check times and the zone's SOA record here; Floci runs no DNS check.
+            .body("VerificationInfo", anEmptyMap());
 
         // DKIM verification status tracks DNS detection independently of the signing flag: disabling
         // DKIM keeps Status=SUCCESS while the CNAMEs remain published.
@@ -1191,6 +1193,7 @@ class SesV2IntegrationTest {
             .body("MailFromAttributes.MailFromDomain", nullValue())
             .body("MailFromAttributes.MailFromDomainStatus", nullValue())
             .body("Policies", notNullValue())
-            .body("Tags", notNullValue());
+            .body("Tags", notNullValue())
+            .body("VerificationInfo", anEmptyMap());
     }
 }
