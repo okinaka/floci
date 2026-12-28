@@ -346,6 +346,20 @@ class AthenaZonedTimestampSidecarIntegrationTest {
     }
 
     @Test
+    void aSortKeyNamedLikeAFrameUnitIsNoFrame() {
+        String from = " FROM (SELECT with_timezone(d, 'Asia/Tokyo') AS range, d, INTERVAL '1' DAY AS rows, INTERVAL '1' DAY AS groups "
+                + "FROM (VALUES (DATE '2026-12-01'), (DATE '2026-12-02'), (DATE '2026-12-04')) AS t (d)) AS t";
+        for (String key : List.of("range", "t.range", "range + rows", "range + t.groups", "t.range + coalesce(t.rows, groups)")) {
+            ResultSet results = results("SELECT count(*) OVER (w RANGE rows PRECEDING) AS a, count(*) OVER (ORDER BY " + key
+                    + " RANGE BETWEEN CURRENT ROW AND groups FOLLOWING) AS b, count(*) OVER z AS c, hour(range) AS h" + from
+                    + " WINDOW w AS (ORDER BY " + key + "), z AS (ORDER BY " + key + " ROWS 1 PRECEDING) ORDER BY d");
+
+            assertEquals(List.of(List.of("a", "b", "c", "h"), List.of("1", "2", "1", "0"), List.of("2", "1", "2", "0"),
+                    List.of("1", "1", "2", "0")), values(results), key);
+        }
+    }
+
+    @Test
     void aRangeOfAnIntervalInParenthesesTakesAZonedSortKey() {
         for (String offset : List.of("INTERVAL '1' DAY", "(INTERVAL '1' DAY)", "((INTERVAL '1' DAY))")) {
             ResultSet results = results("SELECT count(*) OVER (ORDER BY ts RANGE BETWEEN " + offset

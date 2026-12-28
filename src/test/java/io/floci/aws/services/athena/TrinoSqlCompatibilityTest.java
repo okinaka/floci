@@ -578,7 +578,7 @@ class TrinoSqlCompatibilityTest {
                 "SELECT sum(n) OVER (ORDER BY ts ROWS 2 PRECEDING) FROM t")) {
             assertEquals(sql, translateBesideAZonedValue(sql));
         }
-        for (String bounds : List.of("gap PRECEDING", "BETWEEN (b - a) PRECEDING AND CURRENT ROW",
+        for (String bounds : List.of("gap PRECEDING", "range PRECEDING", "k * range / 2 PRECEDING", "BETWEEN (b - a) PRECEDING AND CURRENT ROW",
                 "BETWEEN 2 PRECEDING AND k FOLLOWING", "(days_between(a, INTERVAL '1' DAY)) PRECEDING")) {
             assertEquals("SELECT sum(n) OVER (ORDER BY floci_instant(ts) RANGE " + bounds.replace("b - a", "floci_difference(b, a)")
                             + ") FROM t",
@@ -599,6 +599,18 @@ class TrinoSqlCompatibilityTest {
         for (String frame : List.of("\"w\"", "\"w\" RANGE 2 PRECEDING", "\"w\" RANGE UNBOUNDED PRECEDING", "\"w\" ROWS k PRECEDING")) {
             String kept = query.formatted(frame, "ts");
             assertEquals(kept, translateBesideAZonedValue(kept));
+        }
+        for (String key : List.of("rows", "t.groups", "range", "t.range", "coalesce(t.rows, ts)", "(groups)")) {
+            for (String direction : List.of("", " DESC", " NULLS LAST")) {
+                assertEquals(query.formatted("\"w\" RANGE rows PRECEDING", "floci_instant(" + key + ")" + direction),
+                        translateBesideAZonedValue(query.formatted("\"w\" RANGE rows PRECEDING", key + direction)));
+                String inline = "SELECT sum(n) OVER (ORDER BY %s%s RANGE BETWEEN range PRECEDING AND t.rows FOLLOWING) FROM t";
+                assertEquals(inline.formatted("floci_instant(" + key + ")", direction),
+                        translateBesideAZonedValue(inline.formatted(key, direction)));
+                String rows = "SELECT sum(n) OVER (w RANGE gap PRECEDING) FROM t WINDOW w AS (PARTITION BY k), "
+                        + "z AS (ORDER BY " + key + direction + " ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)";
+                assertEquals(rows, translateBesideAZonedValue(rows));
+            }
         }
         String others = "WITH q AS (SELECT ts FROM t ORDER BY ts) SELECT array_agg(ts ORDER BY ts), sum(n) OVER (w RANGE gap PRECEDING) "
                 + "FROM q WINDOW w AS (PARTITION BY k)";

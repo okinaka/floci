@@ -381,8 +381,9 @@ final class TrinoSqlCompatibility {
     private static final List<String> RANGE = List.of("RANGE");
     /** Words a window frame's bound follows, so a parenthesis after one opens no call. */
     private static final Set<String> FRAME_KEYWORDS = Set.of("RANGE", "BETWEEN", "AND");
-    /** The words that open a window's frame without a {@code RANGE}. */
-    private static final Set<String> FRAME_UNITS = Set.of("ROWS", "GROUPS");
+    private static final Set<String> FRAME_UNITS = Set.of("RANGE", "ROWS", "GROUPS");
+    /** Words that can follow a sort key, or a bound of a frame, and so a column named like a frame's unit. */
+    private static final Set<String> AFTER_COLUMN = Set.of("ASC", "DESC", "NULLS", "AT", "PRECEDING", "FOLLOWING");
     /** The words that end a bound of a window's frame that is given by an offset. */
     private static final Set<String> FRAME_DIRECTIONS = Set.of("PRECEDING", "FOLLOWING");
     private static final List<String> INTERVAL = List.of("INTERVAL");
@@ -1162,12 +1163,13 @@ final class TrinoSqlCompatibility {
             return null;
         }
         String rest = sql.substring(start, start + length);
-        int range = lastTopLevel(rest, at -> keywordsEnd(rest, at, RANGE) > at);
-        boolean interval = range >= 0 && holdsInterval(rest.substring(range));
-        if (range < 0 ? !lendsItsKey(sql, i, rest) : !interval && !holdsComputedOffset(rest.substring(range))) {
+        int frame = frameStart(rest);
+        boolean interval = frame >= 0 && holdsInterval(rest.substring(frame));
+        if (frame < 0 ? !lendsItsKey(sql, i, rest) : keywordsEnd(rest, frame, RANGE) == frame
+                || !interval && !holdsComputedOffset(rest.substring(frame))) {
             return null;
         }
-        int end = range < 0 ? length : range;
+        int end = frame < 0 ? length : frame;
         Matcher key = SORT_KEY.matcher(withoutComments(rest.substring(0, end)));
         if (!key.matches() || key.group(1).isBlank()) {
             return null;
@@ -1178,13 +1180,33 @@ final class TrinoSqlCompatibility {
     }
 
     /**
-     * Whether the {@code ORDER BY} at {@code i}, which {@code key} follows up to its closing parenthesis, sorts a
-     * window of a {@code WINDOW} clause by one key and without a frame, in a statement where a window takes over a
+     * Index of the unit that opens the frame after a window's sort {@code keys}, or -1 when none follows them: the
+     * last one outside parentheses that a bound follows, since a column can be named like a unit.
+     */
+    private static int frameStart(String keys) {
+        List<Span> tokens = tokens(keys, keys.length());
+        int found = -1;
+        int depth = 0;
+        for (int j = 0; j < tokens.size() - 1; j++) {
+            char c = keys.charAt(tokens.get(j).start());
+            depth += c == '(' ? 1 : c == ')' ? -1 : 0;
+            Span next = tokens.get(j + 1);
+            if (depth == 0 && FRAME_UNITS.contains(word(keys, tokens.get(j))) && !AFTER_COLUMN.contains(word(keys, next))
+                    && (keys.charAt(next.start()) == '(' || keys.charAt(next.start()) == '"'
+                            || isIdentifierChar(keys.charAt(next.start())))) {
+                found = tokens.get(j).start();
+            }
+        }
+        return found;
+    }
+
+    /**
+     * Whether the {@code ORDER BY} at {@code i}, which {@code key} without a frame follows up to its closing
+     * parenthesis, sorts a window of a {@code WINDOW} clause by one key, in a statement where a window takes over a
      * named one and adds a {@code RANGE} of an offset: {@code OVER (w RANGE gap PRECEDING)}.
      */
     private static boolean lendsItsKey(String sql, int i, String key) {
-        if (splitTopLevel(key, true).size() != 1
-                || tokens(key, key.length()).stream().anyMatch(token -> FRAME_UNITS.contains(word(key, token)))) {
+        if (splitTopLevel(key, true).size() != 1) {
             return false;
         }
         List<Span> before = tokens(sql, i);
@@ -1217,18 +1239,21 @@ final class TrinoSqlCompatibility {
         return false;
     }
 
-    /** Whether a column or an expression says how far one of the {@code bounds} of a frame reaches, not a number alone. */
+    /**
+     * Whether a column or an expression says how far one of the {@code bounds} of a frame, which start with its
+     * {@code RANGE}, reaches, not a number alone.
+     */
     private static boolean holdsComputedOffset(String bounds) {
         boolean computed = false;
         int depth = 0;
-        for (Span token : tokens(bounds, bounds.length())) {
+        for (Span token : tokens(bounds, bounds.length()).stream().skip(1).toList()) {
             char c = bounds.charAt(token.start());
             String word = word(bounds, token);
             if (c == '(') {
                 depth++;
             } else if (c == ')') {
                 depth--;
-            } else if (depth == 0 && FRAME_KEYWORDS.contains(word)) {
+            } else if (depth == 0 && ("BETWEEN".equals(word) || "AND".equals(word))) {
                 computed = false;
             } else if (depth == 0 && FRAME_DIRECTIONS.contains(word)) {
                 if (computed) {
