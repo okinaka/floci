@@ -36,6 +36,9 @@ public class Contact {
     @JsonProperty("DefaultSubscriptionStatus")
     private String defaultSubscriptionStatus;
 
+    @JsonProperty("ContactExpiryTime")
+    private Instant contactExpiryTime;
+
     @JsonProperty("CreatedTimestamp")
     private Instant createdTimestamp;
 
@@ -55,6 +58,7 @@ public class Contact {
         this.unsubscribeAll = other.unsubscribeAll;
         this.attributesData = other.attributesData;
         this.defaultSubscriptionStatus = other.defaultSubscriptionStatus;
+        this.contactExpiryTime = other.contactExpiryTime;
         this.createdTimestamp = other.createdTimestamp;
         this.lastUpdatedTimestamp = other.lastUpdatedTimestamp;
     }
@@ -86,6 +90,14 @@ public class Contact {
     /** Whether only explicit topic opt-ins count for this contact. */
     public boolean optsOutByDefault() {
         return "OPT_OUT".equals(defaultSubscriptionStatus);
+    }
+
+    /** When a contact that SES recorded by itself is deleted; null for a contact that is kept. */
+    public Instant getContactExpiryTime() { return contactExpiryTime; }
+    public void setContactExpiryTime(Instant contactExpiryTime) { this.contactExpiryTime = contactExpiryTime; }
+
+    public boolean hasExpiredAt(Instant now) {
+        return contactExpiryTime != null && !now.isBefore(contactExpiryTime);
     }
 
     public Instant getCreatedTimestamp() { return createdTimestamp; }

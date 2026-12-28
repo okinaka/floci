@@ -379,6 +379,8 @@ public class SesContactController {
         }
         result.put("UnsubscribeAll", c.isUnsubscribeAll());
         result.put("DefaultSubscriptionStatus", c.effectiveDefaultSubscriptionStatus());
+        result.putNull("ContactExpiryTime");
+        putTimestamp(result, "ContactExpiryTime", c.getContactExpiryTime());
         if (full && c.getAttributesData() != null) {
             result.put("AttributesData", c.getAttributesData());
         }

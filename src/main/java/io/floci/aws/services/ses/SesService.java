@@ -13,12 +13,14 @@ import io.floci.aws.services.ses.address.SesAddressSyntax;
 import io.floci.aws.services.ses.mime.SesContentScan;
 import io.floci.aws.services.ses.mime.SesMimeParser;
 import io.floci.aws.services.ses.mime.SesRawMessage;
+import io.floci.aws.services.ses.model.AccountVdmAttributes;
 import io.floci.aws.services.ses.model.BulkEmailEntry;
 import io.floci.aws.services.ses.model.BulkEmailEntryResult;
 import io.floci.aws.services.ses.model.ConfigurationSet;
 import io.floci.aws.services.ses.model.Contact;
 import io.floci.aws.services.ses.model.ContactListOptions;
 import io.floci.aws.services.ses.model.CustomVerificationEmailTemplate;
+import io.floci.aws.services.ses.model.DashboardOptions;
 import io.floci.aws.services.ses.model.DeliveryOptions;
 import io.floci.aws.services.ses.model.EmailContent;
 import io.floci.aws.services.ses.model.Identity;
@@ -38,6 +40,7 @@ import io.floci.aws.services.ses.model.Tenant;
 import io.floci.aws.services.ses.model.TenantResourceAssociation;
 import io.floci.aws.services.ses.model.Topic;
 import io.floci.aws.services.ses.model.TrackingOptions;
+import io.floci.aws.services.ses.model.VdmOptions;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.apache.james.mime4j.dom.Message;
@@ -333,7 +336,7 @@ public class SesService {
                 ? template.templateName()
                 : null;
         requireTenantAssociations(tenant, request.source(), effectiveConfigSet, templateName, request.region());
-        return sendSimpleEmail(request.toBuilder().content(content).build(), content, effectiveConfigSet);
+        return sendSimpleEmail(request.toBuilder().content(content).build(), content, effectiveConfigSet, true);
     }
 
     /**
@@ -580,7 +583,8 @@ public class SesService {
         }
     }
 
-    private String sendSimpleEmail(SendEmailRequest request, EmailContent.Simple content, String effectiveConfigSet) {
+    private String sendSimpleEmail(SendEmailRequest request, EmailContent.Simple content, String effectiveConfigSet,
+                                   boolean recordsTemporaryContact) {
         String source = request.source();
         String region = request.region();
 
@@ -679,6 +683,9 @@ public class SesService {
         publishSendEvents(effectiveConfigSet, messageId, source, content.subject(),
                 request.toAddresses(), request.ccAddresses(), request.bccAddresses(), envelope,
                 suppressedReasons, rejected, request.emailTags(), content.headers(), region);
+        if (recordsTemporaryContact && !rejected && firstNonBlank(content.bodyHtml()) != null) {
+            recordTemporaryContact(envelope, suppressedReasons, listManagement, effectiveConfigSet, region);
+        }
         return messageId;
     }
 
@@ -788,8 +795,9 @@ public class SesService {
             throw new AwsException("InvalidParameterValue", "Raw message could not be parsed.", 400);
         }
         rejectBlockedAttachments(parsed.message());
-        Map<String, String> suppressedReasons = resolveSuppressedReasons(effectiveDestinations,
-                effectiveListManagement(request, effectiveConfigSet), effectiveConfigSet, region);
+        ListManagementOptions listManagement = effectiveListManagement(request, effectiveConfigSet);
+        Map<String, String> suppressedReasons = resolveSuppressedReasons(effectiveDestinations, listManagement,
+                effectiveConfigSet, region);
         boolean rejected = scan == SesContentScan.Result.REJECTED;
         // AWS routes bounces to the Return-Path carried by the message, falling back to the
         // request's return path and then the sender. A rejected message keeps nothing read off its
@@ -839,6 +847,10 @@ public class SesService {
                 effectiveDestinations,
                 suppressedReasons, rejected, rejected ? requestTags(request.emailTags()) : effectiveTags,
                 List.of(), region);
+        if (!rejected && SesRawMessage.hasHtmlBody(parsed.message())) {
+            recordTemporaryContact(effectiveDestinations, suppressedReasons, listManagement, effectiveConfigSet,
+                    region);
+        }
         return messageId;
     }
 
@@ -1908,6 +1920,41 @@ public class SesService {
                 .orElse(null);
     }
 
+    /**
+     * Records the recipient of an HTML email that was not rejected as a temporary contact, on the conditions
+     * SES documents: it is the only one, the email was delivered to it, and engagement tracking is on. Only
+     * Virtual Deliverability Manager counts for that, not an event destination for opens and clicks, and mail
+     * to the mailbox simulator is not recorded (both probed on 2026-12-28).
+     */
+    private void recordTemporaryContact(List<String> envelope, Map<String, String> suppressedReasons,
+                                        ListManagementOptions listManagement, String configurationSetName,
+                                        String region) {
+        if (!hasListManagement(listManagement) || envelope.size() != 1 || !suppressedReasons.isEmpty()
+                || !tracksEngagement(configurationSetName, region)) {
+            return;
+        }
+        String address = extractEmailAddress(envelope.getFirst());
+        if (!SimulatorAddresses.isSimulator(address)) {
+            contactService.recordTemporaryContact(listManagement, address, region);
+        }
+    }
+
+    // A configuration set overrides the account's setting, but SES offers that only once the account has
+    // Virtual Deliverability Manager on.
+    private boolean tracksEngagement(String configurationSetName, String region) {
+        AccountVdmAttributes account = accountService.findAccountVdmAttributes(region).orElse(null);
+        if (account == null || !account.vdmEnabled()) {
+            return false;
+        }
+        return Optional.ofNullable(firstNonBlank(configurationSetName))
+                .flatMap(name -> configSetService.find(name, region))
+                .map(ConfigurationSet::getVdmOptions)
+                .map(VdmOptions::getDashboardOptions)
+                .map(DashboardOptions::getEngagementMetrics)
+                .map("ENABLED"::equals)
+                .orElse(account.engagementMetrics());
+    }
+
     private static boolean hasListManagement(ListManagementOptions listManagement) {
         return listManagement != null && listManagement.contactListName() != null
                 && !listManagement.contactListName().isBlank();
@@ -2118,7 +2165,8 @@ public class SesService {
                 // fail the length check ahead of sender verification (probe-confirmed; the
                 // verified-sender case is unprobed). The bulk sender and return path were checked
                 // above, their syntax by requireBulkAddress and their verification once for the call.
-                String messageId = sendSimpleEmail(entryRequest, rendered, validateEnvelope(entryRequest));
+                // SES recorded no temporary contact for a bulk email (probed on 2026-12-28).
+                String messageId = sendSimpleEmail(entryRequest, rendered, validateEnvelope(entryRequest), false);
                 results.add(BulkEmailEntryResult.success(messageId));
             } catch (AwsException e) {
                 results.add(BulkEmailEntryResult.failure(

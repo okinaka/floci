@@ -34,7 +34,6 @@ final class SesMailboxValidation {
                   Verdict isRoleAddress, Verdict isDisposable, Verdict isRandomInput) {
     }
 
-    private static final String SIMULATOR_DOMAIN = "simulator.amazonses.com";
     private static final Set<String> RESERVED_TLDS = Set.of("example", "invalid", "localhost", "test");
     private static final List<String> RESERVED_DOMAINS = List.of("example.com", "example.net", "example.org");
     private static final Set<String> ROLE_LOCAL_PARTS = Set.of(
@@ -73,7 +72,7 @@ final class SesMailboxValidation {
     }
 
     private static boolean isReserved(String domain) {
-        if (domain.equals(SIMULATOR_DOMAIN)) {
+        if (domain.equals(SimulatorAddresses.DOMAIN)) {
             return false;
         }
         if (hasUnrecognisedTld(domain)) {

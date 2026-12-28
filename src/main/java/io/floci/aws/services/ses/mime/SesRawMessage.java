@@ -4,6 +4,8 @@ import io.floci.aws.core.common.MimeMessages;
 import io.floci.aws.services.ses.model.MessageTag;
 import org.apache.james.mime4j.dom.Entity;
 import org.apache.james.mime4j.dom.Message;
+import org.apache.james.mime4j.dom.Multipart;
+import org.apache.james.mime4j.dom.TextBody;
 import org.apache.james.mime4j.dom.address.Mailbox;
 
 import java.util.ArrayList;
@@ -152,6 +154,15 @@ public final class SesRawMessage {
     private static String headerValueOrEmpty(Entity entity, String name) {
         String value = headerValue(entity, name);
         return value == null ? "" : value;
+    }
+
+    /** Whether the message has an HTML body: a {@code text/html} part that is not an attachment. */
+    public static boolean hasHtmlBody(Entity entity) {
+        if (entity.getBody() instanceof Multipart multipart) {
+            return multipart.getBodyParts().stream().anyMatch(SesRawMessage::hasHtmlBody);
+        }
+        return entity.getBody() instanceof TextBody && "text/html".equalsIgnoreCase(entity.getMimeType())
+                && !"attachment".equalsIgnoreCase(entity.getDispositionType()) && entity.getFilename() == null;
     }
 
     /** Whether {@code name} is an {@code X-SES-*} control header, which SES consumes rather than delivers. */
