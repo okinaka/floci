@@ -312,6 +312,53 @@ class AthenaZonedTimestampSidecarIntegrationTest {
                 List.of("1", "1", "1")), values(results));
     }
 
+    /** How far such a frame reaches is a column's or an expression's to say, an interval or a number. */
+    @Test
+    void aRangeOfAComputedOffsetTakesAZonedSortKey() {
+        String from = " FROM (SELECT with_timezone(d, 'Asia/Tokyo') AS x, d, INTERVAL '1' DAY AS gap, day(d) AS n, 1 AS k "
+                + "FROM (VALUES (DATE '2026-12-01'), (DATE '2026-12-02'), (DATE '2026-12-04')) AS t (d)) ORDER BY d";
+        for (String key : List.of("x", "x + gap", "INTERVAL '1' DAY + x", "date_trunc('day', x)", "d", "n", "n + k")) {
+            String offset = key.startsWith("n") ? "k" : "gap";
+            ResultSet results = results("SELECT count(*) OVER (ORDER BY " + key + " RANGE BETWEEN " + offset
+                    + " PRECEDING AND CURRENT ROW) AS a, count(*) OVER (ORDER BY " + key + " DESC RANGE BETWEEN CURRENT ROW AND ("
+                    + offset + " + " + offset + ") FOLLOWING) AS b, hour(x) AS h" + from);
+
+            assertEquals(List.of(List.of("a", "b", "h"), List.of("1", "1", "0"), List.of("2", "2", "0"), List.of("1", "2", "0")),
+                    values(results), key);
+        }
+    }
+
+    /** The key stands in the WINDOW clause and the frame in OVER, or in another window of that clause. */
+    @Test
+    void aRangeOfAnOffsetTakesTheZonedSortKeyOfANamedWindow() {
+        String from = " FROM (SELECT with_timezone(d, 'Asia/Tokyo') AS x, d, INTERVAL '1' DAY AS gap, day(d) AS n, 1 AS k "
+                + "FROM (VALUES (DATE '2026-12-01'), (DATE '2026-12-02'), (DATE '2026-12-04')) AS t (d))";
+        for (String key : List.of("x", "x + gap", "gap + x", "INTERVAL '1' DAY + x", "x + INTERVAL '1' DAY", "d", "n + k")) {
+            for (String offset : key.startsWith("n") ? List.of("k", "1") : List.of("gap", "INTERVAL '1' DAY")) {
+                ResultSet results = results("SELECT count(*) OVER (w RANGE " + offset + " PRECEDING) AS a, count(*) OVER z AS b, "
+                        + "count(*) OVER y AS c, hour(x) AS h" + from + " WINDOW w AS (ORDER BY " + key + "), z AS (w RANGE BETWEEN "
+                        + "CURRENT ROW AND " + offset + " FOLLOWING), y AS (ORDER BY x, n ROWS 1 PRECEDING) ORDER BY d");
+
+                assertEquals(List.of(List.of("a", "b", "c", "h"), List.of("1", "2", "1", "0"), List.of("2", "1", "2", "0"),
+                        List.of("1", "1", "2", "0")), values(results), key + " " + offset);
+            }
+        }
+    }
+
+    @Test
+    void aSortKeyNamedLikeAFrameUnitIsNoFrame() {
+        String from = " FROM (SELECT with_timezone(d, 'Asia/Tokyo') AS range, d, INTERVAL '1' DAY AS rows, INTERVAL '1' DAY AS groups "
+                + "FROM (VALUES (DATE '2026-12-01'), (DATE '2026-12-02'), (DATE '2026-12-04')) AS t (d)) AS t";
+        for (String key : List.of("range", "t.range", "range + rows", "range + t.groups", "t.range + coalesce(t.rows, groups)")) {
+            ResultSet results = results("SELECT count(*) OVER (w RANGE rows PRECEDING) AS a, count(*) OVER (ORDER BY " + key
+                    + " RANGE BETWEEN CURRENT ROW AND groups FOLLOWING) AS b, count(*) OVER z AS c, hour(range) AS h" + from
+                    + " WINDOW w AS (ORDER BY " + key + "), z AS (ORDER BY " + key + " ROWS 1 PRECEDING) ORDER BY d");
+
+            assertEquals(List.of(List.of("a", "b", "c", "h"), List.of("1", "2", "1", "0"), List.of("2", "1", "2", "0"),
+                    List.of("1", "1", "2", "0")), values(results), key);
+        }
+    }
+
     @Test
     void aRangeOfAnIntervalInParenthesesTakesAZonedSortKey() {
         for (String offset : List.of("INTERVAL '1' DAY", "(INTERVAL '1' DAY)", "((INTERVAL '1' DAY))")) {
@@ -620,6 +667,103 @@ class AthenaZonedTimestampSidecarIntegrationTest {
         assertEquals(List.of("2026-04-07 12:00:00.000 America/New_York", "2026-03-08 13:00:00.000 America/New_York", "13",
                 "2026-04-07 00:00:00.000 America/New_York", "2025-03-07 12:00:00.000 America/New_York",
                 "2026-04-07 12:00:00.000 America/New_York", "2026-03-07 13:00:00.000 America/New_York"), values(results).get(1));
+    }
+
+    /** Noon in New York the day before its clocks change: an hour more is 13:00, a month more is noon again. */
+    @Test
+    void anIntervalWrittenBeforeAValueKeepsItsZone() {
+        String noon = "TIMESTAMP '2026-03-07 17:00:00' AT TIME ZONE 'America/New_York'";
+        ResultSet results = results("SELECT INTERVAL '1' DAY + x, hour(INTERVAL '1' HOUR + x), INTERVAL '1' MONTH + x, "
+                + "-INTERVAL '1' YEAR + x, 2 * INTERVAL '1' HOUR + " + noon + ", INTERVAL '1' HOUR + INTERVAL '1' HOUR + x, "
+                + "INTERVAL '1' MONTH + x - INTERVAL '1' HOUR FROM (SELECT " + noon + " AS x) AS s");
+
+        assertEquals(List.of("2026-03-08 13:00:00.000 America/New_York", "13", "2026-04-07 12:00:00.000 America/New_York",
+                "2025-03-07 12:00:00.000 America/New_York", "2026-03-07 14:00:00.000 America/New_York",
+                "2026-03-07 14:00:00.000 America/New_York", "2026-04-07 11:00:00.000 America/New_York"), values(results).get(1));
+    }
+
+    /** What the interval is made of is only known when the query runs. */
+    @Test
+    void anIntervalThatIsNoLiteralKeepsTheZone() {
+        String noon = "TIMESTAMP '2026-03-07 17:00:00' AT TIME ZONE 'America/New_York'";
+        String from = " FROM (SELECT " + noon + " AS x, TIMESTAMP '2026-03-07 16:00:00' AS p, INTERVAL '1' HOUR AS hours, "
+                + "INTERVAL '1' MONTH AS months, 2 AS k) AS s";
+        for (String hour : List.of("x + hours", "hours + x", "x + (x - p)", "x + COALESCE(NULL, hours)", "(SELECT x) + (SELECT hours)",
+                "x + max(hours) OVER ()", "max(x) OVER () + hours", noon + " + hours", "x - hours + k * hours",
+                "x + CASE WHEN k = 1 THEN months ELSE hours END", "x + k % 7 * INTERVAL '30' MINUTE")) {
+            assertEquals(List.of("2026-03-07 13:00:00.000 America/New_York", "13"),
+                    values(results("SELECT " + hour + ", hour(" + hour + ")" + from)).get(1), hour);
+        }
+        assertEquals(List.of("2026-04-07 12:00:00.000 America/New_York", "2026-04-07 12:00:00.000 America/New_York",
+                        "2026-01-07 12:00:00.000 America/New_York", "2026-04-07 13:00:00.000 America/New_York"),
+                values(results("SELECT x + months, months + x, x - k * months, x + hours + months" + from)).get(1));
+        assertEquals(List.of("2026-03-07 13:00:00.000 America/New_York", "1"),
+                values(results("SELECT x + max(hours), count(*)" + from + " GROUP BY x HAVING x + max(hours) > x")).get(1));
+    }
+
+    /** Sums and differences of any other types are DuckDB's own, whether a zoned value stands beside them or not. */
+    @Test
+    void aSumOfPlainValuesBesideAZonedOneKeepsItsType() {
+        String sums = "SELECT k + n, n - k, k + n * k - n, a + n, k + b, b - a, d + k, d - d, d + hours, hours + d, p + hours, p - hours, "
+                + "p - p, d + t, CAST(t + hours AS varchar), CAST(hours + hours AS varchar), CAST(hours - months AS varchar), "
+                + "k + nothing, k - nothing, p + nothing, sum(k) OVER () + n, count(*) OVER () - k";
+        String from = " FROM (SELECT CAST(1 AS tinyint) AS k, 7 AS n, CAST(1.5 AS decimal(5,2)) AS a, CAST(2.5 AS double) AS b, "
+                + "DATE '2026-01-31' AS d, TIME '10:00:00' AS t, TIMESTAMP '2026-12-02 20:00:00' AS p, INTERVAL '1' HOUR AS hours, "
+                + "INTERVAL '1' MONTH AS months, NULL AS nothing) AS s";
+        ResultSet alone = results(sums + from);
+        ResultSet beside = results(sums + ", p AT TIME ZONE 'Asia/Tokyo'" + from);
+
+        assertEquals(types(alone), types(beside).subList(0, 22));
+        assertEquals(values(alone).get(1), values(beside).get(1).subList(0, 22));
+        // DuckDB limits how deep calls can nest, which a sum of many columns would reach.
+        for (int terms : List.of(32, 300)) {
+            for (String sum : List.of("k" + " + k".repeat(terms - 1), "(".repeat(terms) + "k" + " + k)".repeat(terms - 1) + ")")) {
+                assertEquals(List.of(String.valueOf(terms), "5"), values(results("SELECT " + sum
+                        + ", hour(p AT TIME ZONE 'Asia/Tokyo')" + from.replace("tinyint", "bigint"))).get(1));
+            }
+        }
+    }
+
+    /** A column that is {@code NULL} in every row has no type of its own, so the other one says what the sum is. */
+    @Test
+    void aSumWithAnUntypedNullBesideAZonedValueKeepsItsType() {
+        String sums = "SELECT COALESCE(a + b, 0), COALESCE(a - b, 0), a + b + 1, COALESCE(d - a, d), COALESCE(a + d, d), "
+                + "COALESCE(n - a, n)";
+        String from = " FROM (SELECT NULL AS a, NULL AS b, DATE '2026-01-31' AS d, CAST(1.5 AS decimal(5,2)) AS n) AS s";
+        ResultSet alone = results(sums + from);
+        ResultSet beside = results(sums + ", " + TOKYO + from);
+
+        assertEquals(types(alone), types(beside).subList(0, 6));
+        assertEquals(values(alone).get(1), values(beside).get(1).subList(0, 6));
+        assertEquals("2026-01-31", values(beside).get(1).get(3));
+    }
+
+    /** DuckDB takes such spellings too, and a sum that holds one has to stay whole. */
+    @Test
+    void aSumWithATermOfSeveralWordsBesideAZonedValueRuns() {
+        assertEquals(List.of("2.5", "2.5", "5"), values(results("SELECT k + DOUBLE PRECISION '1.5', "
+                + "k + DOUBLE PRECISION '0.5' + k, hour(" + TOKYO + ") FROM (SELECT 1 AS k) AS s")).get(1));
+        assertEquals(List.of("3.0", "5"), values(results("SELECT max(k) + percentile_cont(0.5) WITHIN GROUP (ORDER BY k + 1), "
+                + "max(hour(" + TOKYO + ")) FROM (SELECT 1 AS k) AS s")).get(1));
+    }
+
+    /** No sum of interval literals is too long to keep the zone, as each only adds to the value before it. */
+    @Test
+    void aLongSumOfIntervalLiteralsKeepsTheZone() {
+        assertEquals("2027-01-31 05:00:00.000 Asia/Tokyo", values(results("SELECT x" + " + INTERVAL '1' DAY".repeat(59)
+                + " FROM (SELECT TIMESTAMP '2026-12-02 20:00:00' AT TIME ZONE 'Asia/Tokyo' AS x) AS s")).get(1).getFirst());
+    }
+
+    /** DuckDB writes a value of a zone's type into JSON without quotes, which no JSON reader takes. */
+    @Test
+    void aZonedValueCastToJsonIsAJsonText() {
+        ResultSet results = results("SELECT json_format(CAST(x AS JSON)), json_format(CAST(x + gap AS JSON)), "
+                + "json_format(CAST(INTERVAL '1' DAY + x AS JSON)), json_format(CAST(ARRAY[x + gap] AS JSON)), "
+                + "json_format(CAST(k + 1 AS JSON)), json_format(CAST(s AS JSON)) FROM (SELECT "
+                + "TIMESTAMP '2026-12-02 20:00:00' AT TIME ZONE 'Asia/Tokyo' AS x, INTERVAL '1' DAY AS gap, 1 AS k, '[1]' AS s) AS t");
+
+        assertEquals(List.of("\"2026-12-02 20:00:00+00\"", "\"2026-12-03 20:00:00+00\"", "\"2026-12-03 20:00:00+00\"",
+                "[\"2026-12-03 20:00:00+00\"]", "2", "[1]"), values(results).get(1));
     }
 
     /** The number is a column, a literal, a window function, an aggregate or a subquery, and months are the zone's. */

@@ -572,15 +572,49 @@ class TrinoSqlCompatibilityTest {
         }
         for (String sql : List.of(
                 "SELECT sum(n) OVER (ORDER BY ts) FROM t ORDER BY ts",
-                "SELECT sum(n) OVER (ORDER BY n RANGE (days_between(a, INTERVAL '1' DAY)) PRECEDING) FROM t",
                 "SELECT sum(n) OVER (ORDER BY n RANGE (2 /* INTERVAL */) PRECEDING) FROM t",
                 "SELECT sum(n) OVER (ORDER BY n RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t",
                 "SELECT sum(n) OVER (ORDER BY ts RANGE UNBOUNDED PRECEDING), INTERVAL '1' DAY FROM t",
                 "SELECT sum(n) OVER (ORDER BY ts ROWS 2 PRECEDING) FROM t")) {
             assertEquals(sql, translateBesideAZonedValue(sql));
         }
+        for (String bounds : List.of("gap PRECEDING", "range PRECEDING", "k * range / 2 PRECEDING", "BETWEEN (b - a) PRECEDING AND CURRENT ROW",
+                "BETWEEN 2 PRECEDING AND k FOLLOWING", "(days_between(a, INTERVAL '1' DAY)) PRECEDING")) {
+            assertEquals("SELECT sum(n) OVER (ORDER BY floci_instant(ts) RANGE " + bounds.replace("b - a", "floci_difference(b, a)")
+                            + ") FROM t",
+                    translateBesideAZonedValue("SELECT sum(n) OVER (ORDER BY ts RANGE " + bounds + ") FROM t"));
+        }
         String plain = "SELECT sum(n) OVER (ORDER BY ts" + range + ") FROM t";
         assertEquals(plain, TrinoSqlCompatibility.translate(plain));
+    }
+
+    @Test
+    void theSortKeyOfANamedWindowLosesItsZoneTypeForARangeOfAnOffset() {
+        String query = "SELECT sum(n) OVER (%s) FROM t WINDOW a AS (ORDER BY k, ts), \"w\" AS /* w */ (PARTITION BY k ORDER BY %s), "
+                + "z AS (ORDER BY ts ROWS 2 PRECEDING)";
+        for (String frame : List.of("\"w\" RANGE gap PRECEDING", "\"w\" RANGE BETWEEN INTERVAL '6' DAY PRECEDING AND CURRENT ROW")) {
+            assertEquals(query.formatted(frame, "floci_instant(ts) DESC NULLS LAST"),
+                    translateBesideAZonedValue(query.formatted(frame, "ts DESC NULLS LAST")));
+        }
+        for (String frame : List.of("\"w\"", "\"w\" RANGE 2 PRECEDING", "\"w\" RANGE UNBOUNDED PRECEDING", "\"w\" ROWS k PRECEDING")) {
+            String kept = query.formatted(frame, "ts");
+            assertEquals(kept, translateBesideAZonedValue(kept));
+        }
+        for (String key : List.of("rows", "t.groups", "range", "t.range", "coalesce(t.rows, ts)", "(groups)")) {
+            for (String direction : List.of("", " DESC", " NULLS LAST")) {
+                assertEquals(query.formatted("\"w\" RANGE rows PRECEDING", "floci_instant(" + key + ")" + direction),
+                        translateBesideAZonedValue(query.formatted("\"w\" RANGE rows PRECEDING", key + direction)));
+                String inline = "SELECT sum(n) OVER (ORDER BY %s%s RANGE BETWEEN range PRECEDING AND t.rows FOLLOWING) FROM t";
+                assertEquals(inline.formatted("floci_instant(" + key + ")", direction),
+                        translateBesideAZonedValue(inline.formatted(key, direction)));
+                String rows = "SELECT sum(n) OVER (w RANGE gap PRECEDING) FROM t WINDOW w AS (PARTITION BY k), "
+                        + "z AS (ORDER BY " + key + direction + " ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)";
+                assertEquals(rows, translateBesideAZonedValue(rows));
+            }
+        }
+        String others = "WITH q AS (SELECT ts FROM t ORDER BY ts) SELECT array_agg(ts ORDER BY ts), sum(n) OVER (w RANGE gap PRECEDING) "
+                + "FROM q WINDOW w AS (PARTITION BY k)";
+        assertEquals(others, translateBesideAZonedValue(others));
     }
 
     /** DuckDB's types with a time zone refuse a precision, and its plain timestamp takes one. */
@@ -642,10 +676,10 @@ class TrinoSqlCompatibilityTest {
                         + "floci_at_timezone(with_timezone(created, 'UTC'), 'UTC')",
                 TrinoSqlCompatibility.translate("SELECT created AT TIME ZONE 'UTC' at  time\nzone 'Etc/GMT-9', "
                         + "at_timezone(with_timezone(created, 'UTC'), 'Z')"));
-        for (String operand : List.of("s.t.\"created\"", "TIMESTAMP '2026-12-02 20:00:00'", "(a + b)", "max(created) OVER w",
+        for (String operand : List.of("s.t.\"created\"", "TIMESTAMP '2026-12-02 20:00:00'", "(a + 1)", "max(created) OVER w",
                 "max(created) FILTER (WHERE c) OVER (PARTITION BY k)", "ARRAY[a, b][1]", "f(x)[1].created",
                 "CASE WHEN c THEN CASE WHEN d THEN a END ELSE b END", "CAST(a AS timestamp)")) {
-            assertEquals("SELECT a + CAST(floci_at_timezone(" + operand + ", 'Asia/Tokyo') AS tstz_Asia_sTokyo) AS v FROM t",
+            assertEquals("SELECT floci_sum(a, CAST(floci_at_timezone(" + operand + ", 'Asia/Tokyo') AS tstz_Asia_sTokyo)) AS v FROM t",
                     TrinoSqlCompatibility.translate("SELECT a + " + operand + IN_TOKYO + " AS v FROM t"), operand);
         }
         assertEquals("SELECT CAST(floci_at_timezone(f(created -- when\n), 'Asia/Tokyo') AS tstz_Asia_sTokyo), "
@@ -670,12 +704,13 @@ class TrinoSqlCompatibilityTest {
         }
     }
 
-    /** A comment between an operator and the value does not hide the operator, which keeps the interval outside. */
+    /** A comment between an operator and the value does not hide the operator, so the interval is added to the difference. */
     @Test
     void anIntervalIsNotMovedWhenACommentSeparatesTheValueFromAnOperatorBeforeIt() {
-        assertEquals("SELECT a - /* c */ " + ZONED_CREATED + " + INTERVAL '1' DAY FROM t",
+        String difference = "SELECT floci_plus(floci_difference(a, " + ZONED_CREATED + "), INTERVAL '1' DAY) FROM t";
+        assertEquals(difference,
                 TrinoSqlCompatibility.translate("SELECT a - /* c */ created AT TIME ZONE 'Asia/Tokyo' + INTERVAL '1' DAY FROM t"));
-        assertEquals("SELECT a - -- c\n" + ZONED_CREATED + " + INTERVAL '1' DAY FROM t",
+        assertEquals(difference,
                 TrinoSqlCompatibility.translate("SELECT a - -- c\ncreated AT TIME ZONE 'Asia/Tokyo' + INTERVAL '1' DAY FROM t"));
     }
 
@@ -707,7 +742,7 @@ class TrinoSqlCompatibilityTest {
     /** As for days: not under another operator. YEAR TO MONTH, which DuckDB does not parse, is left as written. */
     @Test
     void anIntervalOfMonthsIsNotMovedWhereOneOfDaysIsNot() {
-        assertEquals("SELECT a - %s + INTERVAL '1' MONTH, %s + INTERVAL '1-2' YEAR TO MONTH FROM t"
+        assertEquals("SELECT floci_plus_months(floci_difference(a, %s), INTERVAL '1' MONTH), %s + INTERVAL '1-2' YEAR TO MONTH FROM t"
                         .formatted(ZONED_CREATED, ZONED_CREATED),
                 TrinoSqlCompatibility.translate("SELECT a - created AT TIME ZONE 'Asia/Tokyo' + INTERVAL '1' MONTH,"
                         + " created AT TIME ZONE 'Asia/Tokyo' + INTERVAL '1-2' YEAR TO MONTH FROM t"));
@@ -759,7 +794,7 @@ class TrinoSqlCompatibilityTest {
                 TrinoSqlCompatibility.translate("SELECT created AT TIME ZONE 'Asia/Tokyo' + INTERVAL '1' DAY"
                         + " - INTERVAL '6' HOUR, at_timezone(created, 'Asia/Tokyo') - INTERVAL '1' DAY,"
                         + " created AT TIME ZONE 'UTC' + INTERVAL '1' DAY FROM t"));
-        assertEquals("SELECT a - %s + INTERVAL '1' DAY, %s + gap FROM t".formatted(ZONED_CREATED, ZONED_CREATED),
+        assertEquals("SELECT floci_plus(floci_difference(a, %s), INTERVAL '1' DAY), floci_sum(%s, gap) FROM t".formatted(ZONED_CREATED, ZONED_CREATED),
                 TrinoSqlCompatibility.translate("SELECT a - created AT TIME ZONE 'Asia/Tokyo' + INTERVAL '1' DAY,"
                         + " created AT TIME ZONE 'Asia/Tokyo' + gap FROM t"));
     }
@@ -967,13 +1002,92 @@ class TrinoSqlCompatibilityTest {
                         + "date_trunc('day', ts AT TIME ZONE 'Asia/Tokyo') + INTERVAL '1' DAY - INTERVAL '1' MONTH, "
                         + "s.x - INTERVAL '2' HOUR FROM t"));
         for (String kept : List.of("current_timestamp - INTERVAL '1' DAY", "now() - INTERVAL '1' DAY",
-                "TIMESTAMP '2026-12-02 20:00:00' + INTERVAL '1' DAY", "a - b + INTERVAL '1' DAY", "a + k * gap",
+                "TIMESTAMP '2026-12-02 20:00:00' + INTERVAL '1' DAY",
                 "a + INTERVAL '1' DAY % 2", "INTERVAL '1' DAY + INTERVAL '2' HOUR", "'a + INTERVAL ''1'' DAY'")) {
             assertEquals("SELECT " + kept + ", " + ZONED_TS + " FROM t",
                     TrinoSqlCompatibility.translate("SELECT " + kept + ", ts AT TIME ZONE 'Asia/Tokyo' FROM t"));
         }
         String plain = "SELECT a + INTERVAL '1' DAY FROM t";
         assertEquals(plain, TrinoSqlCompatibility.translate(plain));
+    }
+
+    /** An interval can stand before the value, as Trino's sum takes the two in either order. */
+    @Test
+    void anIntervalWrittenBeforeAValueIsAddedAsOneAfterIt() {
+        for (String sum : List.of("INTERVAL '1' DAY + a; floci_plus(a, INTERVAL '1' DAY)",
+                "-INTERVAL '1' MONTH + a; floci_plus_months(a, -INTERVAL '1' MONTH)",
+                "k * INTERVAL '1' HOUR + a - INTERVAL '1' YEAR; floci_plus_months(floci_plus(a, k * INTERVAL '1' HOUR), -INTERVAL '1' YEAR)",
+                "INTERVAL '1' DAY + INTERVAL '2' HOUR + a; floci_plus(a, INTERVAL '1' DAY + INTERVAL '2' HOUR)",
+                "INTERVAL '1' DAY + (INTERVAL '1' HOUR + a); floci_plus((floci_plus(a, INTERVAL '1' HOUR)), INTERVAL '1' DAY)",
+                "INTERVAL '1' DAY /* c */ + -- d\na; floci_plus(a, INTERVAL '1' DAY)",
+                "INTERVAL '1' DAY + " + TS_IN_TOKYO + "; floci_plus(" + ZONED_TS + ", INTERVAL '1' DAY)")) {
+            assertBesideAZone(sum.split("; ")[1], sum.split("; ")[0]);
+        }
+    }
+
+    /** Nothing in the query says which of these is an interval, so the macros pick by the types. */
+    @Test
+    void whatMayBeAnIntervalIsAddedByTheTypeItHas() {
+        for (String sum : List.of("a + gap; floci_sum(a, gap)", "gap + a; floci_sum(gap, a)", "a - gap; floci_difference(a, gap)",
+                "a + k * gap - b; floci_difference(floci_sum(a, k * gap), b)", "a - b + INTERVAL '1' DAY; floci_plus(floci_difference(a, b), INTERVAL '1' DAY)",
+                "a + k % 7 * INTERVAL '1' DAY; floci_sum(a, k % 7 * INTERVAL '1' DAY)",
+                "a + (b - TIMESTAMP '2026-12-02 20:00:00'); floci_sum(a, (b - TIMESTAMP '2026-12-02 20:00:00'))",
+                "a + (b - (c - d)); floci_sum(a, (floci_difference(b, (floci_difference(c, d)))))",
+                "a + max(gap) OVER (PARTITION BY b + c); floci_sum(a, max(gap) OVER (PARTITION BY floci_sum(b, c)))",
+                "f(a + gap) - 1; f(floci_sum(a, gap)) - 1", "CASE a + gap WHEN b - c THEN 1 END; CASE floci_sum(a, gap) WHEN floci_difference(b, c) THEN 1 END",
+                TS_IN_TOKYO + " + gap; floci_sum(" + ZONED_TS + ", gap)")) {
+            assertBesideAZone(sum.split("; ")[1], sum.split("; ")[0]);
+        }
+    }
+
+    /** A number, a text, a NULL and a moment that is written out are none of a zone's type and no interval. */
+    @Test
+    void aSumThatHoldsNoIntervalIsKept() {
+        for (String kept : List.of("a + 1", "1 + a + b", "a - -1.5e+1", "a - (15)", "a + 2 * (3)", "a + NULL", "a || 'x' || b", "-a", "a * b / c",
+                "a - current_timestamp", "now() + gap", "TIMESTAMP '2026-12-02 20:00:00' + gap", "a + b || c", "a, -b", "x -> x",
+                "count(*) + 1", "'a + b'", "\"a + b\"", "a /* + b */")) {
+            assertBesideAZone(kept, kept);
+        }
+        String plain = "SELECT INTERVAL '1' DAY + a, a + gap FROM t";
+        assertEquals(plain, TrinoSqlCompatibility.translate(plain));
+    }
+
+    /** DuckDB limits how deep calls can nest, in one sum or in sums of sums, and reads operators to any length here. */
+    @Test
+    void onlySoManySumsStandInOneAnother() {
+        String calls = "floci_sum(".repeat(32) + "a" + ", b)".repeat(32);
+        assertBesideAZone(calls + " + b + b", "a" + " + b".repeat(34));
+        String nested = "(floci_sum(".repeat(32) + "a" + ", b))".repeat(32);
+        assertBesideAZone("((" + nested + " + b) + b)", "(".repeat(34) + "a" + " + b)".repeat(34));
+        assertBesideAZone("floci_plus(".repeat(60) + "a" + ", INTERVAL '1' DAY)".repeat(60), "a" + " + INTERVAL '1' DAY".repeat(60));
+        assertBesideAZone("floci_plus(".repeat(32) + "a" + ", INTERVAL '1' DAY)".repeat(32) + " + b",
+                "a" + " + INTERVAL '1' DAY".repeat(32) + " + b");
+        String untaken = "CASE WHEN k THEN b ELSE " + "floci_sum(".repeat(32) + "b" + ", b)".repeat(32) + " END";
+        assertBesideAZone("a + " + untaken, "a + CASE WHEN k THEN b ELSE b" + " + b".repeat(32) + " END");
+    }
+
+    /** A term that goes on after what looks like its end is no term, so the sum before it is all that can be a call. */
+    @Test
+    void aTermOfSeveralWordsKeepsItsSum() {
+        for (String kept : List.of("a + DOUBLE PRECISION '1.5'", "a + INTERVAL 5 DAY", "a - INTERVAL (k) DAY",
+                "a + TIMESTAMP WITH TIME ZONE '2026-12-02 20:00:00+00'", "a + percentile_cont(0.5) WITHIN GROUP (ORDER BY k)",
+                "a + lag(b) IGNORE NULLS OVER (ORDER BY k)")) {
+            assertBesideAZone(kept, kept);
+        }
+        assertBesideAZone("floci_sum(a, b) + DOUBLE PRECISION '1.5'", "a + b + DOUBLE PRECISION '1.5'");
+        assertBesideAZone("floci_sum(a, b) precision", "a + b precision");
+        assertBesideAZone("floci_sum(a, interval)", "a + interval");
+    }
+
+    @Test
+    void aCastToJsonBesideAZonedValueTakesItsInstant() {
+        assertBesideAZone("CAST(floci_instant(floci_sum(a, gap) ) AS JSON)", "CAST(a + gap AS JSON)");
+        assertBesideAZone("TRY_CAST(floci_instant(a ) AS json)", "TRY_CAST(a AS json)");
+    }
+
+    private static void assertBesideAZone(String expected, String written) {
+        assertEquals("SELECT " + expected + ", " + ZONED_TS + " FROM t",
+                TrinoSqlCompatibility.translate("SELECT " + written + ", " + TS_IN_TOKYO + " FROM t"), written);
     }
 
     /** The literal in the product tells a length of time from months, whatever the number is and where it stands. */
