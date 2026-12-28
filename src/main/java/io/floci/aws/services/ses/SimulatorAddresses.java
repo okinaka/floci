@@ -1,5 +1,7 @@
 package io.floci.aws.services.ses;
 
+import java.util.Locale;
+
 /**
  * Recognises the AWS Amazon SES mailbox simulator addresses
  * (see https://docs.aws.amazon.com/ses/latest/dg/send-an-email-from-console.html#send-email-simulator)
@@ -13,12 +15,18 @@ package io.floci.aws.services.ses;
  */
 final class SimulatorAddresses {
 
+    static final String DOMAIN = "simulator.amazonses.com";
     static final String SUCCESS = "success@simulator.amazonses.com";
     static final String BOUNCE = "bounce@simulator.amazonses.com";
     static final String COMPLAINT = "complaint@simulator.amazonses.com";
     static final String SUPPRESSION_LIST = "suppressionlist@simulator.amazonses.com";
 
     private SimulatorAddresses() {}
+
+    /** Whether the address is at the simulator at all, one of the mailboxes below or not. */
+    static boolean isSimulator(String address) {
+        return address != null && address.trim().toLowerCase(Locale.ROOT).endsWith("@" + DOMAIN);
+    }
 
     static boolean isSuccess(String address) {
         return SUCCESS.equalsIgnoreCase(canonicalize(address));

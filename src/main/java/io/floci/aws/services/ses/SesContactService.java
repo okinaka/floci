@@ -21,6 +21,7 @@ import org.jboss.logging.Logger;
 import tools.jackson.core.type.TypeReference;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -31,6 +32,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -62,6 +64,7 @@ public class SesContactService implements SesTaggable {
     private static final int MAX_TOPICS_PER_LIST = 20;
     private static final int MAX_DISPLAY_NAME_LENGTH = 128;
     private static final int MAX_LIST_DESCRIPTION_LENGTH = 500;
+    private static final Duration TEMPORARY_CONTACT_LIFETIME = Duration.ofDays(60);
 
     private final StorageBackend<String, ContactList> contactListStore;
     private final StorageBackend<String, Contact> contactStore;
@@ -502,7 +505,7 @@ public class SesContactService implements SesTaggable {
         synchronized (contactMutationLock) {
             ContactList list = getContactList(listName, region);
             SesContactAttributes.validateData(attributesData, listName, list.getAttributesSchema());
-            if (contactStore.get(key).isPresent()) {
+            if (findContact(key).isPresent()) {
                 throw new AwsException("AlreadyExistsException",
                         emailAddress + " already exists in List.", 400);
             }
@@ -524,7 +527,7 @@ public class SesContactService implements SesTaggable {
     public ContactWithList getContact(String listName, String emailAddress, String region) {
         validateEmailAddress(emailAddress);
         ContactList list = getContactList(listName, region);
-        Contact contact = contactStore.get(contactKey(region, listName, emailAddress))
+        Contact contact = findContact(contactKey(region, listName, emailAddress))
                 .orElseThrow(() -> contactNotFound(emailAddress));
         return new ContactWithList(contact, list);
     }
@@ -644,10 +647,21 @@ public class SesContactService implements SesTaggable {
 
     private List<Contact> contactsOf(String listName, String region) {
         String prefix = "contact::" + region + "::" + listName + "::";
+        Instant now = Instant.now(clock);
         return contactStore.scan(k -> k.startsWith(prefix)).stream()
+                .filter(contact -> !contact.hasExpiredAt(now))
                 .sorted(Comparator.comparing(Contact::getEmailAddress,
                         Comparator.nullsFirst(Comparator.naturalOrder())))
                 .toList();
+    }
+
+    /**
+     * The stored contact, unless it is a temporary one whose time is up: every operation takes it as deleted. It
+     * stays in the store until its address is recorded again or the list is deleted, as looking for such contacts
+     * on each send would read the whole list.
+     */
+    private Optional<Contact> findContact(String key) {
+        return contactStore.get(key).filter(contact -> !contact.hasExpiredAt(Instant.now(clock)));
     }
 
     public Contact updateContact(String listName, String emailAddress, List<TopicPreference> topicPreferences,
@@ -660,7 +674,7 @@ public class SesContactService implements SesTaggable {
         // can't purge the contact/list between validation and the write (which would resurrect it).
         synchronized (contactMutationLock) {
             ContactList list = getContactList(listName, region);
-            Contact existing = contactStore.get(key).orElseThrow(() -> contactNotFound(emailAddress));
+            Contact existing = findContact(key).orElseThrow(() -> contactNotFound(emailAddress));
             SesContactAttributes.validateData(attributesData, listName, list.getAttributesSchema());
             updated = new Contact(existing);
             // Verified against real AWS: TopicPreferences merge by topic name (omitting keeps existing);
@@ -671,6 +685,11 @@ public class SesContactService implements SesTaggable {
             }
             if (defaultSubscriptionStatus != null) {
                 updated.setDefaultSubscriptionStatus(defaultSubscriptionStatus);
+            }
+            // Probed on 2026-12-28: either change keeps a temporary contact for good, also with UnsubscribeAll.
+            if (!updated.optsOutByDefault() || updated.getTopicPreferences().stream()
+                    .anyMatch(preference -> "OPT_IN".equals(preference.getSubscriptionStatus()))) {
+                updated.setContactExpiryTime(null);
             }
             updated.setUnsubscribeAll(unsubscribeAll != null && unsubscribeAll);
             updated.setAttributesData(attributesData);
@@ -687,6 +706,7 @@ public class SesContactService implements SesTaggable {
      * the unsubscribe flag it omits are cleared rather than merged, unlike
      * {@link #updateContact}, whose topic preferences merge by name. The {@code DefaultSubscriptionStatus}
      * is kept: SES documents no import field for it, and says nothing of what an import does to it.
+     * An expiry time is not, as SES documents imported contacts as permanent.
      */
     public Contact replaceContact(String listName, String emailAddress, List<TopicPreference> topicPreferences,
                                   Boolean unsubscribeAll, String attributesData, String region) {
@@ -697,10 +717,11 @@ public class SesContactService implements SesTaggable {
         // validation and the write.
         synchronized (contactMutationLock) {
             ContactList list = getContactList(listName, region);
-            Contact existing = contactStore.get(key).orElseThrow(() -> contactNotFound(emailAddress));
+            Contact existing = findContact(key).orElseThrow(() -> contactNotFound(emailAddress));
             SesContactAttributes.validateData(attributesData, listName, list.getAttributesSchema());
             updated = new Contact(existing);
             updated.setTopicPreferences(topicPreferences);
+            updated.setContactExpiryTime(null);
             updated.setUnsubscribeAll(unsubscribeAll != null && unsubscribeAll);
             updated.setAttributesData(attributesData);
             updated.setLastUpdatedTimestamp(Instant.now(clock));
@@ -718,7 +739,7 @@ public class SesContactService implements SesTaggable {
         // found", and an updateContact can't put a just-deleted contact back (resurrecting it).
         synchronized (contactMutationLock) {
             getContactList(listName, region);
-            if (contactStore.get(key).isEmpty()) {
+            if (findContact(key).isEmpty()) {
                 throw contactNotFound(emailAddress);
             }
             contactStore.delete(key);
@@ -875,12 +896,12 @@ public class SesContactService implements SesTaggable {
      */
     public Contact getOrAutoCreateContact(ContactList list, String email, String region) {
         String key = contactKey(region, list.getContactListName(), email);
-        Contact existing = contactStore.get(key).orElse(null);
+        Contact existing = findContact(key).orElse(null);
         if (existing != null) {
             return existing;
         }
         synchronized (contactMutationLock) {
-            Contact raced = contactStore.get(key).orElse(null);
+            Contact raced = findContact(key).orElse(null);
             if (raced != null) {
                 return raced;
             }
@@ -900,11 +921,38 @@ public class SesContactService implements SesTaggable {
     }
 
     /**
+     * Records {@code email} as a temporary contact when {@code listManagement} names a topic whose
+     * {@code SubscriptionManagement} is {@code DISABLED}, for the caller to call once such an email was
+     * delivered. A contact already on the list stays as it is, so another email does not put its expiry off
+     * (probed on 2026-12-28). A list or topic deleted during the send is ignored, as the email is out.
+     */
+    public void recordTemporaryContact(ListManagementOptions listManagement, String email, String region) {
+        String listName = listManagement.contactListName();
+        String key = contactKey(region, listName, email);
+        synchronized (contactMutationLock) {
+            ContactList list = contactListStore.get(contactListKey(region, listName)).orElse(null);
+            if (list == null || isSubscriptionManaged(list, listManagement.topicName())
+                    || findContact(key).isPresent()) {
+                return;
+            }
+            Contact contact = new Contact(email);
+            Instant now = Instant.now(clock);
+            contact.setDefaultSubscriptionStatus("OPT_OUT");
+            contact.setCreatedTimestamp(now);
+            contact.setLastUpdatedTimestamp(now);
+            contact.setContactExpiryTime(now.plus(TEMPORARY_CONTACT_LIFETIME));
+            contactStore.put(key, contact);
+        }
+        LOG.infov("Recorded temporary SES contact {0} in list {1} on send (region {2})", email, listName, region);
+    }
+
+    /**
      * Whether a contact is opted out for a list-managed send. A contact with {@code UnsubscribeAll}
      * is opted out of everything. When no topic is given, so is one whose own
      * {@code DefaultSubscriptionStatus} is {@code OPT_OUT}. When a topic is given, an explicit preference
      * for it decides; absent one, the contact's {@code OPT_OUT} suppresses, and otherwise the topic's
-     * {@code DefaultSubscriptionStatus} is used. This follows the SES model and was not probed at send time.
+     * {@code DefaultSubscriptionStatus} is used. The contact's {@code OPT_OUT} was probed with a topic on
+     * 2026-12-28; without one this follows the SES model.
      */
     public boolean isListManagementOptedOut(Contact contact, ContactList list, String topicName) {
         if (topicName == null) {
@@ -966,7 +1014,7 @@ public class SesContactService implements SesTaggable {
                 throw new AwsException("BadRequestException",
                         "Topic " + effectiveTopic + " does not exist in contact list " + listName + ".", 400);
             }
-            Contact contact = contactStore.get(key).map(Contact::new).orElseGet(() -> {
+            Contact contact = findContact(key).map(Contact::new).orElseGet(() -> {
                 Contact created = new Contact(emailAddress);
                 created.setCreatedTimestamp(Instant.now(clock));
                 return created;

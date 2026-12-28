@@ -429,8 +429,8 @@ record SesContactAttributeFilter(String logicalOperator, List<Group> groups) {
         return switch (name) {
             case EMAIL -> List.of(contact.getEmailAddress());
             case UNSUBSCRIBE_ALL -> List.of(contact.isUnsubscribeAll());
-            // Floci gives no contact an expiry time.
-            case CONTACT_EXPIRY_TIME -> List.of();
+            case CONTACT_EXPIRY_TIME ->
+                    contact.getContactExpiryTime() == null ? List.of() : List.of(contact.getContactExpiryTime());
             case OPTED_IN_TOPICS -> topicsWithStatus(contact, list, "OPT_IN");
             case OPTED_OUT_TOPICS -> topicsWithStatus(contact, list, "OPT_OUT");
             default -> SesContactAttributes.typedValue(attributes, name, list.getAttributesSchema().get(name))

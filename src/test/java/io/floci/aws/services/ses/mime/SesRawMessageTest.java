@@ -201,4 +201,30 @@ class SesRawMessageTest {
         assertFalse(SesRawMessage.isControlHeader("X-SESSION"));
         assertFalse(SesRawMessage.isControlHeader("X-Mailer"));
     }
+
+    @Test
+    void hasHtmlBody_findsANestedHtmlPartThatIsNotAnAttachment() {
+        String mixed = "Content-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\n";
+        String alternative = "Content-Type: multipart/alternative; boundary=a\r\n\r\n"
+                + "--a\r\nContent-Type: text/plain\r\n\r\nx\r\n"
+                + "--a\r\nContent-Type: TEXT/HTML; charset=utf-8\r\n\r\n<p>x</p>\r\n--a--\r\n";
+        String text = "Content-Type: text/plain\r\n\r\nx\r\n";
+        String file = "--m\r\nContent-Type: text/html\r\nContent-Disposition: attachment\r\n\r\n<p>x</p>\r\n";
+        String forwarded = "--m\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: text/html\r\n\r\n<p>x</p>\r\n";
+
+        assertTrue(hasHtmlBody(mixed + alternative + "--m--\r\n"));
+        assertTrue(hasHtmlBody("Content-Type: multipart/related; start=\"<h>\"; boundary=r\r\n\r\n"
+                + "--r\r\nContent-Type: text/html\r\nContent-ID: <h>\r\n\r\n<p>x</p>\r\n--r--\r\n"));
+        assertFalse(hasHtmlBody(mixed + text + file + forwarded + "--m--\r\n"));
+        assertFalse(hasHtmlBody("Subject: s\r\n\r\nx"));
+
+        String attachedAlternative = alternative.replaceFirst("\r\n",
+                "\r\nContent-Disposition: attachment; filename=\"receipt.mime\"\r\n");
+        assertFalse(hasHtmlBody(mixed + text + "--m\r\n" + attachedAlternative + "--m--\r\n"));
+        assertTrue(hasHtmlBody(mixed + text + "--m\r\n" + alternative + "--m--\r\n"));
+    }
+
+    private static boolean hasHtmlBody(String mime) {
+        return SesRawMessage.hasHtmlBody(SesRawMessage.parseRawMessage("MIME-Version: 1.0\r\n" + mime).message());
+    }
 }
