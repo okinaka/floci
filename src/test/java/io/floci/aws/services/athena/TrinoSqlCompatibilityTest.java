@@ -553,6 +553,26 @@ class TrinoSqlCompatibilityTest {
                 TrinoSqlCompatibility.translate("SELECT with_timezone(c, 'nowhere/Zone')"));
     }
 
+    /** Refusing is the macros' work, so a literal and a computed zone are refused alike. */
+    @Test
+    void aLiteralZoneAthenaRefusesReachesTheMacroThatRefusesIt() {
+        assertEquals("SELECT CAST(with_timezone(c, 'JST') AS tstz_JST)",
+                TrinoSqlCompatibility.translate("SELECT with_timezone(c, 'JST')"));
+        assertEquals("SELECT CAST(floci_at_timezone(c, 'JST') AS tstz_JST)",
+                TrinoSqlCompatibility.translate("SELECT c AT TIME ZONE 'JST'"));
+        assertEquals("SELECT CAST(floci_at_timezone(c, 'JST') AS tstz_JST)",
+                TrinoSqlCompatibility.translate("SELECT at_timezone(c, 'JST')"));
+    }
+
+    @Test
+    void theZoneMacroComparesEachRefusedNameInUpperCase() {
+        assertEquals(List.of("JST", "EST", "PST", "CST", "MST", "HST", "BST", "IST", "ROC", "Factory", "SystemV/EST5"),
+                TrinoSqlCompatibility.REFUSED_ZONES);
+        assertTrue(TrinoSqlCompatibility.FUNCTION_MACROS.contains("CASE WHEN "
+                + "upper(floci_n) IN ('JST', 'EST', 'PST', 'CST', 'MST', 'HST', 'BST', 'IST', 'ROC', 'FACTORY', 'SYSTEMV/EST5') "
+                + "THEN error('INVALID_FUNCTION_ARGUMENT: \'\'' || floci_n || '\'\' is not a valid time zone') ELSE floci_n END"));
+    }
+
     /** floci-duck's zone types have no cast DuckDB needs for such a frame; the sum has DuckDB's own type. */
     @Test
     void theSortKeyOfARangeOfAnIntervalLosesItsZoneType() {

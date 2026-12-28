@@ -151,8 +151,22 @@ final class TrinoSqlCompatibility {
     private static final List<String> UNZONED_TYPES = List.of("DATE", "TIMESTAMP", "TIMESTAMP_S", "TIMESTAMP_MS",
             "TIMESTAMP_NS");
 
+    /**
+     * The names DuckDB reads as a time zone and Athena does not. A zone goes through the {@code floci_zone}
+     * macro wherever a query gives one, a literal or a computed one, which refuses these in any letter case. It
+     * reads the zone by {@link #let}: an {@code error} outside a lambda makes DuckDB refuse a {@code TRY} around
+     * the call, whatever the zone. A macro reads its timestamp first, since Trino gives NULL for a NULL one
+     * without looking at the zone.
+     */
+    static final List<String> REFUSED_ZONES = List.of("JST", "EST", "PST", "CST", "MST", "HST", "BST", "IST", "ROC",
+            "Factory", "SystemV/EST5");
+
     static final String FUNCTION_MACROS = String.join("\n",
             "SET TimeZone = 'UTC';",
+            "CREATE OR REPLACE MACRO floci_zone(z) AS " + let("floci_n", "z", "CASE WHEN upper(floci_n) IN ('"
+                    + String.join("', '", REFUSED_ZONES).toUpperCase(Locale.ROOT) + "')"
+                    + " THEN error('INVALID_FUNCTION_ARGUMENT: ''' || floci_n || ''' is not a valid time zone')"
+                    + " ELSE floci_n END") + ";",
             "CREATE OR REPLACE MACRO json_extract_scalar(j, p) AS CASE WHEN json_type(json_extract(j, "
                     + JSON_PATH + ")) IN ('OBJECT', 'ARRAY') THEN NULL ELSE json_extract_string(j, " + JSON_PATH
                     + ") END;",
@@ -182,10 +196,11 @@ final class TrinoSqlCompatibility {
                     + NAMED_ZONE_OFFSET + " % 60 <> 0 THEN 0 ELSE " + NAMED_ZONE_OFFSET + " END);",
             "CREATE OR REPLACE MACRO floci_iso8601_zone(s) AS coalesce(nullif(regexp_extract(s, "
                     + "'T[^+-]*([+-]\\d{2}:\\d{2})$', 1), ''), 'UTC');",
-            "CREATE OR REPLACE MACRO floci_to_iso8601_zoned(i, z) AS strftime(" + INSTANT + " + to_seconds("
+            "CREATE OR REPLACE MACRO floci_to_iso8601_zoned(i, z) AS CASE WHEN i IS NULL OR floci_zone(z) IS NULL THEN NULL"
+                    + " ELSE strftime(" + INSTANT + " + to_seconds("
                     + ZONE_OFFSET + "), '" + ISO_8601_MILLIS + "') || CASE WHEN " + ZONE_OFFSET + " = 0 THEN 'Z'"
                     + " ELSE (CASE WHEN " + ZONE_OFFSET + " < 0 THEN '-' ELSE '+' END) || printf('%02d:%02d', abs("
-                    + ZONE_OFFSET + ") // 3600, abs(" + ZONE_OFFSET + ") % 3600 // 60) END;",
+                    + ZONE_OFFSET + ") // 3600, abs(" + ZONE_OFFSET + ") % 3600 // 60) END END;",
             "CREATE OR REPLACE MACRO floci_type_zone(n) AS replace(replace(replace(replace(replace(replace("
                     + "substr(n, 6), '__', chr(1)), '_s', '/'), '_m', '-'), '_p', '+'), '_c', ':'), chr(1), '_');",
             "CREATE OR REPLACE MACRO floci_is_zone_type(n) AS lower(substr(n, 1, 5)) = 'tstz_';",
@@ -215,6 +230,7 @@ final class TrinoSqlCompatibility {
                     + " THEN error('FUNCTION_NOT_FOUND: Unexpected parameters (' || " + TYPE_NAME
                     + " || ', varchar) for function with_timezone."
                     + " Expected: with_timezone(timestamp(p), varchar(x))')"
+                    + " WHEN t IS NULL OR floci_zone(z) IS NULL THEN NULL"
                     + " WHEN floci_offset_seconds(z) IS NOT NULL"
                     + " THEN " + DUCKDB_TIMEZONE + "('UTC', " + WALL_TIME + ") - to_seconds(floci_offset_seconds(z))"
                     + " WHEN " + DUCKDB_TIMEZONE + "(z, " + EARLIER_INSTANT + ") = " + WALL_TIME
@@ -259,12 +275,16 @@ final class TrinoSqlCompatibility {
                     + ", '\"NULL\"') AND NOT floci_is_zone_type(typeof(floci_t))"
                     + " THEN error('TYPE_MISMATCH: Type of value must be a time or timestamp with or without"
                     + " time zone (actual ' || lower(typeof(floci_t)) || ')')"
-                    + " WHEN " + DUCKDB_TIMEZONE + "(CASE WHEN floci_offset_seconds(z) IS NULL THEN z ELSE 'UTC' END,"
-                    + " TIMESTAMP '2000-01-01 00:00:00') IS NULL THEN NULL"
+                    + " WHEN floci_t IS NULL THEN NULL"
+                    + " WHEN " + DUCKDB_TIMEZONE + "(CASE WHEN floci_offset_seconds(z) IS NULL THEN floci_zone(z) ELSE 'UTC'"
+                    + " END, TIMESTAMP '2000-01-01 00:00:00') IS NULL THEN NULL"
                     + " ELSE CAST(floci_t AS TIMESTAMP WITH TIME ZONE) END") + ";",
-            "CREATE OR REPLACE MACRO timezone(z, t) AS " + DUCKDB_TIMEZONE + "('UTC', " + DUCKDB_TIMEZONE
-                    + "(CASE WHEN floci_offset_seconds(z) IS NULL THEN z ELSE 'UTC' END, floci_at_timezone(t, 'UTC')))"
-                    + " + to_seconds(coalesce(floci_offset_seconds(z), 0));",
+            "CREATE OR REPLACE MACRO timezone(z, t) AS " + let("floci_v", "struct_pack(i := floci_at_timezone(t, 'UTC'), z := z)",
+                    let("floci_i", "struct_extract(floci_v, 'i')", let("floci_z", "struct_extract(floci_v, 'z')",
+                            "CASE WHEN floci_i IS NULL THEN NULL ELSE " + DUCKDB_TIMEZONE + "('UTC', " + DUCKDB_TIMEZONE
+                                    + "(CASE WHEN floci_offset_seconds(floci_z) IS NULL THEN floci_zone(floci_z)"
+                                    + " ELSE 'UTC' END, floci_i))"
+                                    + " + to_seconds(coalesce(floci_offset_seconds(floci_z), 0)) END"))) + ";",
             "CREATE OR REPLACE MACRO at_timezone(t, z) AS timezone(z, t);",
             "CREATE OR REPLACE MACRO floci_zoned(t) AS " + let("floci_v", "t", "CASE WHEN floci_v IS NULL THEN NULL"
                     + " ELSE struct_pack(i := " + VALUE_INSTANT + ", z := CASE WHEN " + ZONED + " THEN " + VALUE_ZONE

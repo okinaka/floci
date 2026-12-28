@@ -122,6 +122,92 @@ class AthenaZonedTimestampSidecarIntegrationTest {
     }
 
     @Test
+    void aNameAthenaDoesNotTakeForAZoneIsRefusedWithItsMessage() {
+        for (String zone : List.of("JST", "EST", "PST", "CST", "MST", "HST", "BST", "IST", "ROC", "Factory",
+                "SystemV/EST5")) {
+            assertNotAZone(zone, "SELECT with_timezone(TIMESTAMP '2026-12-03 05:00:00', '" + zone + "')");
+        }
+        String ts = "TIMESTAMP '2026-12-02 20:00:00'";
+        for (String moved : List.of(ts + " AT TIME ZONE 'JST'", "at_timezone(" + ts + ", 'JST')")) {
+            assertNotAZone("JST", "SELECT " + moved);
+            assertNotAZone("JST", "SELECT to_iso8601(" + moved + ")");
+            assertNotAZone("JST", "SELECT date(" + moved + ") FROM (VALUES (1)) AS t (n)");
+        }
+    }
+
+    /** Athena reads a zone's name in any letter case; whether it words this refusal with the name as written was not probed. */
+    @Test
+    void aRefusedNameIsRefusedInAnyLetterCase() {
+        assertNotAZone("jst", "SELECT with_timezone(TIMESTAMP '2026-12-03 05:00:00', 'jst')");
+        assertNotAZone("Est", "SELECT TIMESTAMP '2026-12-02 20:00:00' AT TIME ZONE 'Est'");
+    }
+
+    @Test
+    void aRefusedNameThatIsComputedIsRefusedToo() {
+        String from = " FROM (VALUES (TIMESTAMP '2026-12-02 20:00:00', 'Asia/Tokyo'), "
+                + "(TIMESTAMP '2026-12-02 20:00:00', 'PST')) AS t (ts, zone)";
+        for (String zoned : List.of("with_timezone(ts, zone)", "ts AT TIME ZONE zone", "at_timezone(ts, zone)",
+                "to_iso8601(with_timezone(ts, zone))", "to_iso8601(ts AT TIME ZONE zone)",
+                "to_iso8601(at_timezone(ts, zone))")) {
+            assertNotAZone("PST", "SELECT " + zoned + from);
+        }
+    }
+
+    @Test
+    void tryGivesNullForARefusedNameAndTheValueForAnyOther() {
+        ResultSet results = results("SELECT try(at_timezone(ts, zone)) AS called, try(ts AT TIME ZONE zone) AS moved, "
+                + "try(ts AT TIME ZONE 'JST') AS literal FROM (VALUES (TIMESTAMP '2026-12-02 20:00:00', 'Asia/Tokyo', 1), "
+                + "(TIMESTAMP '2026-12-02 20:00:00', 'JST', 2)) AS t (ts, zone, n) ORDER BY n");
+
+        String tokyo = "2026-12-03 05:00:00.000 UTC";
+        assertEquals(Arrays.asList(tokyo, tokyo, null), values(results).get(1));
+        assertEquals(Arrays.asList(null, null, null), values(results).get(2));
+    }
+
+    @Test
+    void aNullTimestampGivesNullWhateverTheZone() {
+        String from = " FROM (VALUES (CAST(NULL AS timestamp), 'PST', 1), (CAST(NULL AS timestamp), 'EDT', 2), "
+                + "(TIMESTAMP '2026-12-02 20:00:00', 'Asia/Tokyo', 3)) AS t (ts, zone, n) ORDER BY n";
+        for (String zone : List.of("zone", "'JST'")) {
+            for (String call : List.of("with_timezone(ts, " + zone + ")", "at_timezone(ts, " + zone + ")",
+                    "ts AT TIME ZONE " + zone)) {
+                String rows = "zone".equals(zone) ? from : from.replace("ORDER BY", "WHERE ts IS NULL ORDER BY");
+                ResultSet results = results("SELECT " + call + " AS v, to_iso8601(" + call + ") AS iso" + rows);
+
+                assertEquals(Arrays.asList(null, null), values(results).get(1), call);
+                assertEquals(Arrays.asList(null, null), values(results).get(2), call);
+            }
+        }
+        assertNotAZone("PST", "SELECT ts AT TIME ZONE zone FROM (VALUES (CAST(NULL AS timestamp), 'PST'), "
+                + "(TIMESTAMP '2026-12-02 20:00:00', 'PST')) AS t (ts, zone)");
+    }
+
+    @Test
+    void aRefusedNameIsRefusedInAnExpressionThatMixesZones() {
+        String from = " FROM (VALUES (TIMESTAMP '2026-12-02 20:00:00', 'Asia/Tokyo', 1), "
+                + "(TIMESTAMP '2026-12-02 20:00:00', 'PST', 2)) AS t (ts, zone, n)";
+        assertNotAZone("JST", "SELECT to_iso8601(CASE n WHEN 1 THEN ts AT TIME ZONE 'Asia/Tokyo' "
+                + "ELSE ts AT TIME ZONE 'JST' END)" + from);
+        assertNotAZone("PST", "SELECT hour(CASE n WHEN 1 THEN ts AT TIME ZONE 'Europe/London' "
+                + "ELSE ts AT TIME ZONE zone END)" + from);
+        assertNotAZone("JST", "SELECT date_trunc('day', ts AT TIME ZONE 'JST' + INTERVAL '1' MONTH)" + from);
+        assertNotAZone("JST", "SELECT ts AT TIME ZONE 'JST' AT TIME ZONE 'Asia/Tokyo'" + from);
+    }
+
+    @Test
+    void aLinkOrAnOldNameAthenaTakesIsKept() {
+        String ts = "TIMESTAMP '2026-12-02 20:00:00'";
+        ResultSet results = results("SELECT " + ts + " AT TIME ZONE 'Japan' AS japan, " + ts
+                + " AT TIME ZONE 'est5edt' AS eastern, at_timezone(" + ts + ", 'CET') AS cet, with_timezone("
+                + ts + ", 'CST6CDT') AS central, to_iso8601(at_timezone(ts, zone)) AS computed "
+                + "FROM (VALUES (" + ts + ", 'EST5EDT')) AS t (ts, zone)");
+
+        assertEquals(List.of("2026-12-03 05:00:00.000 Japan", "2026-12-02 15:00:00.000 EST5EDT",
+                "2026-12-02 21:00:00.000 CET", "2026-12-02 20:00:00.000 CST6CDT", "2026-12-02T15:00:00.000-05:00"),
+                values(results).get(1));
+    }
+
+    @Test
     void theZoneSurvivesACteAGroupByAndAnAggregate() {
         ResultSet results = results("WITH e AS (SELECT " + TOKYO + " AS ts) "
                 + "SELECT ts, to_iso8601(ts) AS iso, max(ts) AS mx, to_iso8601(max(ts)) AS mxiso, date(ts) AS d "
@@ -1091,6 +1177,14 @@ class AthenaZonedTimestampSidecarIntegrationTest {
                 + "FROM (VALUES ('Asia/Tokyo')) AS t (zone)");
 
         assertEquals(List.of("2026-12-02 20:00:00.946 UTC"), values(results).get(1));
+    }
+
+    private void assertNotAZone(String zone, String sql) {
+        QueryExecution execution = athena.execute(sql, null);
+
+        assertEquals(QueryExecutionState.FAILED, execution.getStatus().getState(), sql);
+        assertTrue(execution.getStatus().getStateChangeReason().contains("INVALID_FUNCTION_ARGUMENT: '" + zone
+                + "' is not a valid time zone"), sql + ": " + execution.getStatus().getStateChangeReason());
     }
 
     private ResultSet results(String sql) {
