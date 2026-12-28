@@ -6856,6 +6856,18 @@
           "callerPolicyWhenChained": false
         }
       ],
+      "CreateImportJob": [
+        {
+          "action": "ses:GetEmailAddressInsights",
+          "member": "ImportDestination.ContactListDestination.EmailAddressValidation.Status",
+          "values": [
+            "ENABLED"
+          ],
+          "anyResource": true,
+          "keys": {},
+          "callerPolicyWhenChained": false
+        }
+      ],
       "ListContacts": [
         {
           "action": "ses:GetContact",

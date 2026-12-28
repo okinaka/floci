@@ -11,6 +11,7 @@ import java.time.Instant;
  * A SES V2 import job: the S3 source, the suppression-list or contact-list destination, and the
  * job's progress. The destination is flattened (type + action + optional contact list name) since
  * a job has exactly one; the controller rebuilds the AWS {@code ImportDestination} shape from it.
+ * {@code emailAddressValidationStatus} is null for a job created without {@code EmailAddressValidation}.
  */
 @RegisterForReflection
 @JsonIgnoreProperties(ignoreUnknown = true)
@@ -27,12 +28,16 @@ public class ImportJob {
     public static final String STATUS_PROCESSING = "PROCESSING";
     public static final String STATUS_COMPLETED = "COMPLETED";
     public static final String STATUS_FAILED = "FAILED";
+    public static final String VALIDATION_ENABLED = "ENABLED";
+    public static final String VALIDATION_DISABLED = "DISABLED";
 
     private String jobId;
     private String region;
     private String destinationType;
     private String importAction;
     private String contactListName;
+    private String emailAddressValidationStatus;
+    private String confidenceVerdictThreshold;
     private String s3Url;
     private String dataFormat;
     private String jobStatus;
@@ -58,6 +63,16 @@ public class ImportJob {
 
     public String getContactListName() { return contactListName; }
     public void setContactListName(String contactListName) { this.contactListName = contactListName; }
+
+    public String getEmailAddressValidationStatus() { return emailAddressValidationStatus; }
+    public void setEmailAddressValidationStatus(String emailAddressValidationStatus) {
+        this.emailAddressValidationStatus = emailAddressValidationStatus;
+    }
+
+    public String getConfidenceVerdictThreshold() { return confidenceVerdictThreshold; }
+    public void setConfidenceVerdictThreshold(String confidenceVerdictThreshold) {
+        this.confidenceVerdictThreshold = confidenceVerdictThreshold;
+    }
 
     public String getS3Url() { return s3Url; }
     public void setS3Url(String s3Url) { this.s3Url = s3Url; }

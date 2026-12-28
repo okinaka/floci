@@ -1,6 +1,7 @@
 package io.floci.aws.services.ses;
 
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.MimeMessages;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.RequestScopes;
 import io.floci.aws.core.common.SmithyValidationErrors;
@@ -29,6 +30,8 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -45,7 +48,8 @@ import java.util.regex.Pattern;
  * worker then flips it to PROCESSING and applies the records one by one through
  * {@link SesSuppressionService} / {@link SesContactService}, so the imported data lives in those
  * services' stores and only the job record lives here. A record that fails validation is counted
- * in {@code FailedRecordsCount} and the job still completes; the job itself fails when the source
+ * in {@code FailedRecordsCount} and the job still completes, and so is an address a contact list
+ * import with {@code EmailAddressValidation} enabled refuses; the job itself fails when the source
  * cannot be read or the contact list is gone. SES reads the source as itself, so the bucket's
  * policy, and the key's where the object is encrypted under KMS, must let it
  * ({@link SesServiceAccess#mayImport}); a read they refuse fails the job with the AccessDenied S3
@@ -62,9 +66,16 @@ public class SesImportJobService implements Resettable {
     static final int PROGRESS_RECORD_INTERVAL = 100;
     static final String RESTART_FAILURE_MESSAGE = "The emulator restarted before the import finished";
 
-    private static final Pattern S3_URL = Pattern.compile("^s3://([^/]+)/(.*?([^/]+)/?)$");
+    // Written as SES prints it in its validation message, slashes escaped.
+    private static final Pattern S3_URL = Pattern.compile("^s3:\\/\\/([^\\/]+)\\/(.*?([^\\/]+)\\/?)$");
     private static final Set<String> DATA_FORMATS = Set.of(ImportJob.FORMAT_CSV, ImportJob.FORMAT_JSON);
     private static final Set<String> IMPORT_ACTIONS = Set.of(ImportJob.ACTION_PUT, ImportJob.ACTION_DELETE);
+    private static final Set<String> VALIDATION_STATUSES =
+            Set.of(ImportJob.VALIDATION_ENABLED, ImportJob.VALIDATION_DISABLED);
+    private static final String CONTACT_LIST_DESTINATION = "importDestination.contactListDestination";
+    // Not observed on SES: the path is the contact list destination's, with this destination's names.
+    private static final String SUPPRESSION_LIST_ACTION =
+            "importDestination.suppressionListDestination.suppressionListImportAction";
     private static final Set<String> DESTINATION_TYPES =
             Set.of(ImportJob.DESTINATION_SUPPRESSION_LIST, ImportJob.DESTINATION_CONTACT_LIST);
 
@@ -76,6 +87,34 @@ public class SesImportJobService implements Resettable {
     @FunctionalInterface
     interface SourceReader {
         S3Service.ObjectRead open(String bucket, String key, String accountId);
+    }
+
+    /** A request's {@code EmailAddressValidation} as sent: either member is null where the request leaves it out. */
+    public record EmailAddressValidation(String status, String confidenceVerdictThreshold) {
+    }
+
+    /**
+     * A {@code ConfidenceVerdictThreshold} with the lowest delivery likelihood it lets into the list, in the order
+     * SES lists the values. MANAGED is SES's own choice, which the API reference gives as the same as MEDIUM.
+     */
+    enum ConfidenceThreshold {
+        HIGH(SesMailboxValidation.Verdict.HIGH),
+        MEDIUM(SesMailboxValidation.Verdict.MEDIUM),
+        MANAGED(SesMailboxValidation.Verdict.MEDIUM);
+
+        private final SesMailboxValidation.Verdict lowestImported;
+
+        ConfidenceThreshold(SesMailboxValidation.Verdict lowestImported) {
+            this.lowestImported = lowestImported;
+        }
+
+        boolean imports(SesMailboxValidation.Verdict confidence) {
+            return confidence.compareTo(lowestImported) >= 0;
+        }
+
+        private static boolean isName(String value) {
+            return Arrays.stream(values()).anyMatch(threshold -> threshold.name().equals(value));
+        }
     }
 
     private final StorageBackend<String, ImportJob> importJobStore;
@@ -173,7 +212,7 @@ public class SesImportJobService implements Resettable {
 
     public ImportJob createSuppressionListImportJob(String region, String accountId, String s3Url,
                                                     String dataFormat, String importAction) {
-        ImportJob job = newJob(region, s3Url, dataFormat, importAction);
+        ImportJob job = newJob(region, s3Url, dataFormat, importAction, SUPPRESSION_LIST_ACTION, null);
         job.setDestinationType(ImportJob.DESTINATION_SUPPRESSION_LIST);
         return start(job, accountId);
     }
@@ -181,9 +220,30 @@ public class SesImportJobService implements Resettable {
     public ImportJob createContactListImportJob(String region, String accountId, String s3Url,
                                                 String dataFormat, String contactListName,
                                                 String importAction) {
-        ImportJob job = newJob(region, s3Url, dataFormat, importAction);
+        return createContactListImportJob(region, accountId, s3Url, dataFormat, contactListName, importAction, null);
+    }
+
+    /**
+     * {@code validation} is null for a request without {@code EmailAddressValidation}. Probed against real AWS: the
+     * member is refused with any action but PUT, whatever its status, after the model's constraints and before the
+     * contact list is looked up, and a job stores MANAGED for a threshold the request leaves out.
+     */
+    public ImportJob createContactListImportJob(String region, String accountId, String s3Url,
+                                                String dataFormat, String contactListName,
+                                                String importAction, EmailAddressValidation validation) {
+        ImportJob job = newJob(region, s3Url, dataFormat, importAction,
+                CONTACT_LIST_DESTINATION + ".contactListImportAction", validation);
         job.setDestinationType(ImportJob.DESTINATION_CONTACT_LIST);
         job.setContactListName(contactListName);
+        if (validation != null) {
+            if (!ImportJob.ACTION_PUT.equals(importAction)) {
+                throw new AwsException("BadRequestException",
+                        "EmailAddressValidation is supported only when ContactListImportAction is PUT.", 400);
+            }
+            job.setEmailAddressValidationStatus(validation.status());
+            job.setConfidenceVerdictThreshold(Objects.requireNonNullElse(validation.confidenceVerdictThreshold(),
+                    ConfidenceThreshold.MANAGED.name()));
+        }
         requireContactList(job);
         return start(job, accountId);
     }
@@ -207,17 +267,38 @@ public class SesImportJobService implements Resettable {
         }
     }
 
-    private ImportJob newJob(String region, String s3Url, String dataFormat, String importAction) {
+    /**
+     * Probed against real AWS: SES reports every broken constraint at once, the destination's members before the
+     * data source's, and checks a threshold even where the status turns validation off.
+     */
+    private ImportJob newJob(String region, String s3Url, String dataFormat, String importAction,
+                             String importActionPath, EmailAddressValidation validation) {
+        List<String> violations = new ArrayList<>();
+        if (importAction == null || !IMPORT_ACTIONS.contains(importAction)) {
+            violations.add(violation(importActionPath, "Member must satisfy enum value set: [DELETE, PUT]"));
+        }
+        if (validation != null) {
+            String path = CONTACT_LIST_DESTINATION + ".emailAddressValidation";
+            if (validation.confidenceVerdictThreshold() != null
+                    && !ConfidenceThreshold.isName(validation.confidenceVerdictThreshold())) {
+                violations.add(violation(path + ".confidenceVerdictThreshold",
+                        "Member must satisfy enum value set: " + Arrays.toString(ConfidenceThreshold.values())));
+            }
+            if (validation.status() == null) {
+                violations.add(SmithyValidationErrors.notNullWithoutValue(path + ".status"));
+            } else if (!VALIDATION_STATUSES.contains(validation.status())) {
+                violations.add(violation(path + ".status", "Member must satisfy enum value set: [ENABLED, DISABLED]"));
+            }
+        }
         if (s3Url == null || !S3_URL.matcher(s3Url).matches()) {
-            throw validationError("importDataSource.s3Url",
-                    "Member must satisfy regular expression pattern: " + S3_URL.pattern());
+            violations.add(violation("importDataSource.s3Url",
+                    "Member must satisfy regular expression pattern: " + S3_URL.pattern()));
         }
         if (dataFormat == null || !DATA_FORMATS.contains(dataFormat)) {
-            throw validationError("importDataSource.dataFormat",
-                    "Member must satisfy enum value set: [CSV, JSON]");
+            violations.add(violation("importDataSource.dataFormat", "Member must satisfy enum value set: [CSV, JSON]"));
         }
-        if (importAction == null || !IMPORT_ACTIONS.contains(importAction)) {
-            throw validationError("importDestination", "Member must satisfy enum value set: [DELETE, PUT]");
+        if (!violations.isEmpty()) {
+            throw SmithyValidationErrors.badRequest(violations);
         }
         ImportJob job = new ImportJob();
         job.setJobId(UUID.randomUUID().toString());
@@ -359,6 +440,9 @@ public class SesImportJobService implements Resettable {
             contactService.deleteContact(list, record.emailAddress(), job.getRegion());
             return;
         }
+        if (ImportJob.VALIDATION_ENABLED.equals(job.getEmailAddressValidationStatus())) {
+            requireImportable(job, record.emailAddress());
+        }
         // PUT over an existing contact replaces it outright rather than merging: probed against real
         // AWS, an import record that omits a topic, the attributes, or the unsubscribe flag clears
         // them. That is not UpdateContact's contract, so it has its own service path.
@@ -371,6 +455,27 @@ public class SesImportJobService implements Resettable {
             }
             contactService.replaceContact(list, record.emailAddress(), record.topicPreferences(),
                     record.unsubscribeAll(), record.attributesData(), job.getRegion());
+        }
+    }
+
+    /**
+     * Probed against real AWS: an import with validation enabled leaves out an address on the account's suppression
+     * list, whatever its confidence, and then one whose delivery likelihood is under the job's threshold. Either is
+     * a failed record, and a contact already in the list under that address stays as it was. Not observed on SES: a
+     * row written with a display name or angle brackets, where the suppression list is asked for the address inside
+     * them, the one the confidence is rated on.
+     */
+    private void requireImportable(ImportJob job, String emailAddress) {
+        String mailbox = emailAddress == null ? null : MimeMessages.addrSpec(emailAddress);
+        if (suppressionService.findSuppressedDestination(job.getRegion(), mailbox).isPresent()) {
+            throw new AwsException("BadRequestException",
+                    emailAddress + " is not imported, the address is on the account suppression list.", 400);
+        }
+        SesMailboxValidation.Verdict confidence = SesMailboxValidation.evaluate(emailAddress).isValid();
+        ConfidenceThreshold threshold = ConfidenceThreshold.valueOf(job.getConfidenceVerdictThreshold());
+        if (!threshold.imports(confidence)) {
+            throw new AwsException("BadRequestException", emailAddress + " is not imported, its email validation"
+                    + " confidence (" + confidence + ") is below the threshold (" + threshold + ").", 400);
         }
     }
 
@@ -390,8 +495,8 @@ public class SesImportJobService implements Resettable {
     /** Oldest first, Floci's own order since SES's could not be observed; the paged list resumes on it. */
     public List<ImportJob> listImportJobs(String region, String destinationType) {
         if (destinationType != null && !DESTINATION_TYPES.contains(destinationType)) {
-            throw validationError("importDestinationType",
-                    "Member must satisfy enum value set: [SUPPRESSION_LIST, CONTACT_LIST]");
+            throw SmithyValidationErrors.badRequest(violation("importDestinationType",
+                    "Member must satisfy enum value set: [SUPPRESSION_LIST, CONTACT_LIST]"));
         }
         return importJobStore.scan(k -> k.startsWith(keyPrefix(region))).stream()
                 .filter(j -> destinationType == null || destinationType.equals(j.getDestinationType()))
@@ -449,9 +554,8 @@ public class SesImportJobService implements Resettable {
         }
     }
 
-    private static AwsException validationError(String path, String constraint) {
-        return SmithyValidationErrors.badRequest(
-                "Value at '" + path + "' failed to satisfy constraint: " + constraint);
+    private static String violation(String path, String constraint) {
+        return "Value at '" + path + "' failed to satisfy constraint: " + constraint;
     }
 
     static String key(String region, String jobId) {

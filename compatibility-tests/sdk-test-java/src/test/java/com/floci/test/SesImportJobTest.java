@@ -24,6 +24,9 @@ import software.amazon.awssdk.services.sesv2.model.CreateImportJobResponse;
 import software.amazon.awssdk.services.sesv2.model.DataFormat;
 import software.amazon.awssdk.services.sesv2.model.DeleteContactListRequest;
 import software.amazon.awssdk.services.sesv2.model.DeleteSuppressedDestinationRequest;
+import software.amazon.awssdk.services.sesv2.model.EmailAddressValidation;
+import software.amazon.awssdk.services.sesv2.model.EmailAddressValidationConfidenceVerdictThreshold;
+import software.amazon.awssdk.services.sesv2.model.FeatureStatus;
 import software.amazon.awssdk.services.sesv2.model.GetContactRequest;
 import software.amazon.awssdk.services.sesv2.model.GetContactResponse;
 import software.amazon.awssdk.services.sesv2.model.GetImportJobRequest;
@@ -47,6 +50,7 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 /**
  * SDK compatibility test for the SES v2 import-job APIs: CreateImportJob / GetImportJob /
@@ -63,6 +67,7 @@ class SesImportJobTest {
     private static final String LIST = "compat-import-job-list";
     private static final String SUPPRESSION_KEY = "suppression.csv";
     private static final String CONTACTS_KEY = "contacts.json";
+    private static final String VALIDATED_KEY = "validated.csv";
 
     private static SesV2Client sesV2;
     private static S3Client s3;
@@ -82,6 +87,9 @@ class SesImportJobTest {
                         {"emailAddress":"carol@example.com","unsubscribeAll":false,"attributesData":"{\\"Name\\":\\"Carol\\"}","topicPreferences":[{"topicName":"Sports","subscriptionStatus":"OPT_IN"}]}
                         {"emailAddress":"dave@example.com","unsubscribeAll":true}
                         """));
+        // Floci rates an address in a reserved domain as unlikely to be delivered, and any other as likely.
+        s3.putObject(PutObjectRequest.builder().bucket(BUCKET).key(VALIDATED_KEY).build(),
+                RequestBody.fromString("emailAddress\nerin@floci.io\nfrank@example.com\n"));
         sesV2.createContactList(CreateContactListRequest.builder()
                 .contactListName(LIST)
                 .topics(Topic.builder().topicName("Sports").displayName("Sports")
@@ -106,7 +114,7 @@ class SesImportJobTest {
                     DeleteSuppressedDestinationRequest.builder().emailAddress(address).build()));
         }
         quietly(() -> sesV2.deleteContactList(DeleteContactListRequest.builder().contactListName(LIST).build()));
-        for (String key : List.of(SUPPRESSION_KEY, CONTACTS_KEY)) {
+        for (String key : List.of(SUPPRESSION_KEY, CONTACTS_KEY, VALIDATED_KEY)) {
             quietly(() -> s3.deleteObject(DeleteObjectRequest.builder().bucket(BUCKET).key(key).build()));
         }
         quietly(() -> s3.deleteBucket(DeleteBucketRequest.builder().bucket(BUCKET).build()));
@@ -252,6 +260,43 @@ class SesImportJobTest {
     @DisplayName("GetImportJob for an unknown id throws NotFoundException")
     void getImportJob_unknown() {
         assertThatThrownBy(() -> sesV2.getImportJob(GetImportJobRequest.builder().jobId("no-such-job").build()))
+                .isInstanceOf(NotFoundException.class);
+    }
+
+    @Test
+    @Order(7)
+    @DisplayName("CreateImportJob with EmailAddressValidation enabled leaves out an address unlikely to be delivered")
+    void createImportJob_emailAddressValidation() throws InterruptedException {
+        assumeFalse(TestFixtures.isRealAws(), "SES bills each validated address, and the verdicts are Floci's own");
+        String jobId = sesV2.createImportJob(CreateImportJobRequest.builder()
+                .importDataSource(ImportDataSource.builder()
+                        .s3Url("s3://" + BUCKET + "/" + VALIDATED_KEY).dataFormat(DataFormat.CSV).build())
+                .importDestination(ImportDestination.builder()
+                        .contactListDestination(ContactListDestination.builder()
+                                .contactListName(LIST)
+                                .contactListImportAction(ContactListImportAction.PUT)
+                                .emailAddressValidation(EmailAddressValidation.builder()
+                                        .status(FeatureStatus.ENABLED).build())
+                                .build())
+                        .build())
+                .build()).jobId();
+
+        GetImportJobResponse job = pollUntilTerminal(jobId);
+        assertThat(job.jobStatus()).isEqualTo(JobStatus.COMPLETED);
+        EmailAddressValidation validation = job.importDestination().contactListDestination().emailAddressValidation();
+        assertThat(validation.status()).isEqualTo(FeatureStatus.ENABLED);
+        assertThat(validation.confidenceVerdictThreshold())
+                .isEqualTo(EmailAddressValidationConfidenceVerdictThreshold.MANAGED);
+        assertThat(job.processedRecordsCount()).isEqualTo(2);
+        assertThat(job.failedRecordsCount()).isEqualTo(1);
+        assertThat(sesV2.getImportJob(GetImportJobRequest.builder().jobId(contactJobId).build())
+                .importDestination().contactListDestination().emailAddressValidation()).isNull();
+
+        assertThat(sesV2.getContact(GetContactRequest.builder()
+                .contactListName(LIST).emailAddress("erin@floci.io").build()).emailAddress())
+                .isEqualTo("erin@floci.io");
+        assertThatThrownBy(() -> sesV2.getContact(GetContactRequest.builder()
+                .contactListName(LIST).emailAddress("frank@example.com").build()))
                 .isInstanceOf(NotFoundException.class);
     }
 

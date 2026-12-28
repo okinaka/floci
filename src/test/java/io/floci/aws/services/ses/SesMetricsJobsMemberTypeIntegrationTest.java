@@ -52,7 +52,12 @@ class SesMetricsJobsMemberTypeIntegrationTest {
                         "{\"ImportDataSource\": {\"S3Url\": 1, \"DataFormat\": \"CSV\"}}", NUMBER),
                 Arguments.of("arrayImportDestination", "{\"ImportDestination\": []}", LIST),
                 Arguments.of("stringContactListDestination",
-                        "{\"ImportDestination\": {\"ContactListDestination\": \"x\"}}", EXPECTED_NULL));
+                        "{\"ImportDestination\": {\"ContactListDestination\": \"x\"}}", EXPECTED_NULL),
+                Arguments.of("stringEmailAddressValidation",
+                        "{\"ImportDestination\": {\"ContactListDestination\": {\"EmailAddressValidation\": \"x\"}}}",
+                        EXPECTED_NULL),
+                Arguments.of("numericValidationStatus", "{\"ImportDestination\": {\"ContactListDestination\":"
+                        + " {\"EmailAddressValidation\": {\"Status\": 1}}}}", NUMBER));
     }
 
     static Stream<Arguments> createExportJobCases() {
