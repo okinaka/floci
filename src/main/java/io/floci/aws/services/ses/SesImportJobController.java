@@ -4,6 +4,7 @@ import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.MediaTypes;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.RegionResolver;
+import io.floci.aws.services.ses.SesImportJobService.EmailAddressValidation;
 import io.floci.aws.services.ses.model.ImportJob;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.Consumes;
@@ -88,8 +89,12 @@ public class SesImportJobController {
             } else {
                 String listName = readRequiredStringField(contactList, "ContactListName");
                 String action = readRequiredStringField(contactList, "ContactListImportAction");
+                JsonNode validation = contactList.path("EmailAddressValidation");
                 job = importJobService.createContactListImportJob(region, accountId, s3Url, dataFormat,
-                        listName, action);
+                        listName, action, validation.isObject()
+                                ? new EmailAddressValidation(stringMemberOrAbsent(validation, "Status"),
+                                        stringMemberOrAbsent(validation, "ConfidenceVerdictThreshold"))
+                                : null);
             }
             LOG.infov("SES V2 CreateImportJob: {0}", job.getJobId());
             ObjectNode result = objectMapper.createObjectNode();
@@ -152,6 +157,13 @@ public class SesImportJobController {
             ObjectNode contactList = destination.putObject("ContactListDestination");
             contactList.put("ContactListName", job.getContactListName());
             contactList.put("ContactListImportAction", job.getImportAction());
+            if (job.getEmailAddressValidationStatus() == null) {
+                contactList.putNull("EmailAddressValidation");
+            } else {
+                contactList.putObject("EmailAddressValidation")
+                        .put("Status", job.getEmailAddressValidationStatus())
+                        .put("ConfidenceVerdictThreshold", job.getConfidenceVerdictThreshold());
+            }
         }
         node.put("JobStatus", job.getJobStatus());
         putTimestamp(node, "CreatedTimestamp", job.getCreatedTimestamp());

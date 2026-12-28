@@ -950,6 +950,51 @@ class SesV2IamEnforcementIntegrationTest {
         }
     }
 
+    /**
+     * A CreateImportJob whose contact list destination enables {@code EmailAddressValidation} is also authorized as
+     * {@code ses:GetEmailAddressInsights}, on {@code *}, as the SES v2 model says of the structure ("To create an
+     * import job with validation enabled, you need permission for ses:GetEmailAddressInsights and
+     * ses:GetSuppressedDestination, in addition to ses:CreateImportJob"), while one that turns validation off, or
+     * gives none, needs {@code ses:CreateImportJob} alone. {@code ses:GetSuppressedDestination} is not asked for: the
+     * Service Authorization Reference gives it a tenant to act on, and an import job names none.
+     */
+    @Test
+    void anImportValidatingAddressesIsAlsoAuthorizedAsGetEmailAddressInsights() {
+        String list = contactList();
+        String createOnly = userWithPolicy("""
+                {"Version":"2012-10-17","Statement":[
+                  {"Effect":"Allow","Action":"ses:CreateImportJob","Resource":"*"}]}""");
+        String both = userWithPolicy("""
+                {"Version":"2012-10-17","Statement":[{"Effect":"Allow",
+                  "Action":["ses:CreateImportJob","ses:GetEmailAddressInsights"],"Resource":"*"}]}""");
+
+        for (String validation : List.of("{\"Status\":\"ENABLED\"}",
+                "{\"Status\":\"ENABLED\",\"ConfidenceVerdictThreshold\":\"HIGH\"}")) {
+            Response refused = importContacts(createOnly, list, validation);
+            assertAccessDenied(refused);
+            refused.then().body("message", containsString("ses:GetEmailAddressInsights"));
+            importContacts(both, list, validation).then().statusCode(200);
+        }
+        importContacts(createOnly, list, "{\"Status\":\"DISABLED\"}").then().statusCode(200);
+        importContacts(createOnly, list, null).then().statusCode(200);
+    }
+
+    /**
+     * A CreateImportJob putting the contacts of a source object that does not exist into {@code list}, with the
+     * {@code EmailAddressValidation} given, none for null: an authorized one is created, and fails when it runs.
+     */
+    private static Response importContacts(String accessKeyId, String list, String validation) {
+        return given()
+            .contentType("application/json")
+            .header("Authorization", auth(accessKeyId, "ses"))
+            .body("{\"ImportDestination\":{\"ContactListDestination\":{\"ContactListName\":\"" + list
+                    + "\",\"ContactListImportAction\":\"PUT\""
+                    + (validation == null ? "" : ",\"EmailAddressValidation\":" + validation)
+                    + "}},\"ImportDataSource\":{\"S3Url\":\"s3://sesv2-iam-imports/contacts.csv\","
+                    + "\"DataFormat\":\"CSV\"}}")
+        .when().post("/v2/email/import-jobs");
+    }
+
     private static String contactPolicy(String actions, String list) {
         return "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[" + actions
                 + "],\"Resource\":\"" + contactListArn(list) + "\"}]}";

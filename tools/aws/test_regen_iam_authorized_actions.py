@@ -6383,6 +6383,84 @@ def test_a_member_documented_as_requiring_what_the_reference_does_not_give_fails
         r.documented_member_companions([document], models)
 
 
+VALIDATION_DOCUMENTATION = (
+    "<p>An object that defines the email address validation options for a contact list import job.</p> <p>To create an "
+    "import job with validation enabled, you need permission for <code>ses:GetEmailAddressInsights</code> and "
+    "<code>ses:GetSuppressedDestination</code>, in addition to <code>ses:CreateImportJob</code>.</p>")
+VALIDATION_STATUS = "ImportDestination.ContactListDestination.EmailAddressValidation.Status"
+
+
+def import_document(validation: str = VALIDATION_DOCUMENTATION, listed: tuple[str, ...] = (
+        "CreateImportJob", "GetEmailAddressInsights", "GetSuppressedDestination"),
+                    statuses: tuple[str, ...] = ("ENABLED", "DISABLED"),
+                    thresholds: tuple[str, ...] = ("MEDIUM", "HIGH", "MANAGED")) -> tuple[dict, dict]:
+    """SES's reference listing CreateImportJob as authorized by `listed`, its own action and one other of no type and
+    one on a tenant, and botocore's v2 model of its request, whose contact list destination holds a validation
+    structure documented as `validation` says, its status one of `statuses` and its threshold one of `thresholds`."""
+    document = {"Name": "ses", "Operations": [{"Name": "CreateImportJob", "SDK": [{"Name": "sesv2"}],
+                                               "AuthorizedActions": [{"Service": "ses", "Name": name}
+                                                                     for name in listed]}],
+                "Actions": [{"Name": "CreateImportJob"}, {"Name": "GetEmailAddressInsights"},
+                            {"Name": "GetSuppressedDestination", "Resources": [{"Name": "tenant"}]}]}
+    model = {"operations": {"CreateImportJob": {"input": {"shape": "CreateImportJobRequest"}}}, "shapes": {
+        "String": {"type": "string"}, "FeatureStatus": {"type": "string", "enum": list(statuses)},
+        "Threshold": {"type": "string", "enum": list(thresholds)},
+        "CreateImportJobRequest": {"type": "structure", "members": {
+            "ImportDestination": {"shape": "ImportDestination"}}},
+        "ImportDestination": {"type": "structure", "members": {
+            "ContactListDestination": {"shape": "ContactListDestination"}}},
+        "ContactListDestination": {"type": "structure", "members": {
+            "ContactListName": {"shape": "String"},
+            "EmailAddressValidation": {"shape": "EmailAddressValidation"}}},
+        "EmailAddressValidation": {"type": "structure", "documentation": validation, "members": {
+            "Status": {"shape": "FeatureStatus"}, "ConfidenceVerdictThreshold": {"shape": "Threshold"}}}}}
+    return document, {"sesv2": model}
+
+
+def test_a_structure_documented_as_needing_permissions_where_enabled_needs_them_where_the_request_enables_it():
+    document, models = import_document()
+    # ses:GetSuppressedDestination acts on a tenant, which an import job names none of, and is left unread.
+    needed = [{"action": "ses:GetEmailAddressInsights", "member": VALIDATION_STATUS, "values": ["ENABLED"],
+               "anyResource": True, "keys": {}, "callerPolicyWhenChained": False}]
+    assert r.documented_structure_companions([document], models) == {"ses": {"CreateImportJob": needed}}
+    assert r.companions([document], None, models=models) == {"ses": {"CreateImportJob": needed}}
+    built = anchored()
+    built["companions"] = {"ses": {"CreateImportJob": needed}}
+    assert r.validate(built, []) == []
+    assert json.loads(r.OUTPUT.read_text())["companions"]["ses"]["CreateImportJob"] == needed
+    # One another reading gives the operation is left to it.
+    assert r.documented_structure_companions([document], models, {"ses": {"CreateImportJob": [
+        {"action": "ses:GetEmailAddressInsights"}]}}) == {}
+
+
+def test_a_structure_needing_an_action_of_the_operations_own_type_needs_it_on_the_operations_resources():
+    document, models = import_document()
+    document["Actions"][0]["Resources"] = [{"Name": "tenant"}]
+    assert r.documented_structure_companions([document], models)["ses"]["CreateImportJob"] == [
+        {"action": "ses:GetEmailAddressInsights", "member": VALIDATION_STATUS, "values": ["ENABLED"],
+         "anyResource": True, "keys": {}, "callerPolicyWhenChained": False},
+        {"action": "ses:GetSuppressedDestination", "member": VALIDATION_STATUS, "values": ["ENABLED"],
+         "types": ["tenant"], "callerPolicyWhenChained": False}]
+
+
+def test_a_structure_documented_for_another_operation_gives_this_one_nothing():
+    document, models = import_document(VALIDATION_DOCUMENTATION.replace("ses:CreateImportJob", "ses:CreateExportJob"))
+    assert r.documented_structure_companions([document], models) == {}
+
+
+@pytest.mark.parametrize("changed, message", [
+    ({"listed": ("CreateImportJob", "GetSuppressedDestination")},
+     "of which the reference does not list ses:GetEmailAddressInsights for the operation"),
+    ({"statuses": ("ON", "OFF")}, "where it is enabled, which no member of it can be set to"),
+    ({"thresholds": ("ENABLED", "MANAGED")},
+     "where it is enabled, which ConfidenceVerdictThreshold and Status of it can be set to"),
+])
+def test_a_structure_documented_as_needing_what_the_sources_do_not_place_fails_the_generation(changed, message):
+    document, models = import_document(**changed)
+    with pytest.raises(ValueError, match=message):
+        r.documented_structure_companions([document], models)
+
+
 def copy_document(operation: str = "CopyDistribution", items: tuple[str, ...] = (
         "GetDistribution", "CreateDistribution", "CopyDistribution")) -> tuple[dict, dict]:
     """CloudFront's reference listing `operation` for the `cloudfront` client as authorized by its own action and each

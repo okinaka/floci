@@ -7990,8 +7990,9 @@ def companions(documents: list[dict], page: dict | None,
     boolean member named after them, where it sets it to true (`member_flag_companions`), and those its documentation
     needs for the kind of thing a member's value says it acts on (`kind_companions`) and for the options of the
     request it lists (`option_companions`), and those its documentation of a request member says a request giving the
-    member needs (`documented_member_companions`). Each request is read in botocore's model of its client (`models` by
-    client, botocore's own unless given)."""
+    member needs (`documented_member_companions`), or its documentation of a structure of the request says a request
+    setting the structure so needs (`documented_structure_companions`). Each request is read in botocore's model of its
+    client (`models` by client, botocore's own unless given)."""
     found = _session_tag_companions(documents, session_tags)
     for namespace, operations in endpoint_operations(documents, endpoints)[1].items():
         for operation, needed in operations.items():
@@ -8022,7 +8023,7 @@ def companions(documents: list[dict], page: dict | None,
         for operation, needed in operations.items():
             found.setdefault(namespace, {}).setdefault(operation, []).extend(needed)
     for reading in (documented_companions, member_flag_companions, kind_companions, option_companions,
-                    documented_member_companions):
+                    documented_member_companions, documented_structure_companions):
         for namespace, operations in reading(documents, models, found).items():
             for operation, needed in operations.items():
                 # An operation checked as another's action (CloudFront's CreateDistributionWithTags, as
@@ -8255,6 +8256,12 @@ OPTION_RE = re.compile(r"^(?:an? |the )?(?P<words>[A-Za-z]+(?: [a-z]+)*?)(?P<tru
 # ses:ListContacts.").
 MEMBER_ALSO_RE = re.compile(r"\balso requires permission for (?P<action>[a-z0-9-]+:[A-Za-z]+) on the "
                             r"(?P<words>[a-z]+(?: [a-z]+)*), in addition to (?P<own>[a-z0-9-]+:[A-Za-z]+)\.")
+# A sentence of a structure of a request saying a request setting it so needs actions beside the operation's own ("To
+# create an import job with validation enabled, you need permission for ses:GetEmailAddressInsights and
+# ses:GetSuppressedDestination, in addition to ses:CreateImportJob."): the word saying how it is set, and the actions.
+STRUCTURE_NEEDS_RE = re.compile(r"\b(?P<value>[a-z]+), you need permission for (?P<actions>[a-z0-9-]+:[A-Za-z]+"
+                                r"(?:(?:,| and|, and) [a-z0-9-]+:[A-Za-z]+)*), in addition to "
+                                r"(?P<own>[a-z0-9-]+:[A-Za-z]+)\.")
 # botocore's documentation of a structure of a request saying what one of its members asks for invokes an action in
 # another Region (`destination_region_companions`: DynamoDB's ReplicationGroupUpdate, "A new replica to be added to an
 # existing regional table or global table. This request invokes the CreateTableReplica action in the destination
@@ -8576,6 +8583,66 @@ def _documented_members(shapes: dict, name: str, path: str = "", within: tuple[s
             yield at + (".*" if held["type"] in ("structure", "list", "map") else ""), spec["documentation"]
         if held["type"] == "structure":
             yield from _documented_members(shapes, spec["shape"], at + ".", (*within, name))
+
+
+def documented_structure_companions(documents: list[dict], models: dict[str, dict] | None = None,
+                                    given: dict[str, dict[str, list[dict]]] | None = None
+                                    ) -> dict[str, dict[str, list[dict]]]:
+    """The actions botocore's documentation of a structure of an operation's request says a request setting the
+    structure so needs beside the operation's own: SES's EmailAddressValidation, "To create an import job with
+    validation enabled, you need permission for ses:GetEmailAddressInsights and ses:GetSuppressedDestination, in
+    addition to ses:CreateImportJob." The word before the comma is a value of the enum one member of the structure takes
+    (`ENABLED`, of its `Status`), and each action is needed where the request gives that member that value, for each
+    action the reference lists for the operation, not tagging, which the tag-on-create table checks, nor given by
+    another reading (`given`): on the operation's own resources of the types the reference gives both it and the
+    operation's own action (step 3.1), or on `*` where the reference gives the action no type (`anyResource`), as
+    `member_flag_companions` places its actions. One whose types the operation's own action is given none of acts on
+    nothing the operation names, and is left unread (ses:GetSuppressedDestination, on a tenant). A word no member's
+    enum has, or two have, and an action the reference does not list for the operation, fail the generation, as the
+    check would be lost; a sentence naming another operation's action as the request's own is a shared structure's, and
+    says nothing of this one. Read in botocore's model of each client the reference lists the operation for (`models`
+    by client, botocore's own unless given)."""
+    found: dict[str, dict[str, list[dict]]] = {}
+    loaded: dict[str, dict | None] = {}
+    data = None if models is not None else resolve_botocore_data(None)[0]
+    for document in documents:
+        namespace = document.get("Name")
+        actions = {reference.get("Name"): reference for reference in document.get("Actions") or []}
+        for operation in document.get("Operations") or []:
+            name = operation.get("Name")
+            already = {companion["action"] for companion in ((given or {}).get(namespace) or {}).get(name, [])}
+            listed = {f"{service}:{each}" for service, each in _authorized_actions(namespace, operation)}
+            needed: dict[tuple[str, str], dict] = {}
+            for shapes, spec in _client_requests(namespace, operation, models, loaded, data):
+                for path, structure in _request_structures(shapes, spec):
+                    for sentence in STRUCTURE_NEEDS_RE.finditer(
+                            _documentation_text(structure.get("documentation") or "")):
+                        if sentence["own"] != f"{namespace}:{name}":
+                            continue
+                        value = sentence["value"].upper()
+                        said = f"botocore's documentation of {path} of {namespace}:{name} needs {sentence['actions']}"
+                        set_by = sorted(member for member, held in (structure.get("members") or {}).items()
+                                        if value in shapes[held["shape"]].get("enum", ()))
+                        if len(set_by) != 1:
+                            raise ValueError(f"{said} where it is {sentence['value']}, which "
+                                             f"{' and '.join(set_by) or 'no member'} of it can be set to")
+                        for action in re.findall(r"[a-z0-9-]+:[A-Za-z]+", sentence["actions"]):
+                            if action in already:
+                                continue
+                            if action not in listed or action.split(":", 1)[0] != namespace:
+                                raise ValueError(f"{said}, of which the reference does not list {action} for the "
+                                                 f"operation")
+                            each = action.split(":", 1)[1]
+                            types, own = _own_types(actions, each, name)
+                            if _tagging(actions, each) or types and not own:
+                                continue
+                            needed[action, f"{path}.{set_by[0]}"] = {
+                                "values": [value], **({"types": own} if types else {"anyResource": True, "keys": {}})}
+            if needed:
+                found.setdefault(namespace, {})[name] = [
+                    {"action": action, "member": member, **placed, "callerPolicyWhenChained": False}
+                    for (action, member), placed in sorted(needed.items())]
+    return found
 
 
 def kind_companions(documents: list[dict], models: dict[str, dict] | None = None,

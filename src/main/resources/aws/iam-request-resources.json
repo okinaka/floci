@@ -20870,7 +20870,7 @@
     "securityhub:ListStandardsControlAssociations": {"securityhub:DescribeStandardsControls": "listed"},
     "securityhub:StartExportJobV2": {"securityhub:GetFindings": "listed"},
     "securityhub:UpdateSecurityControl": {"securityhub:UpdateStandardsControl": "listed"},
-    "ses:CreateImportJob": {"ses:GetEmailAddressInsights": "listed", "ses:GetSuppressedDestination": "listed"},
+    "ses:CreateImportJob": {"ses:GetSuppressedDestination": "listed"},
     "ses:SendBulkEmail": {"ses:SendBulkTemplatedEmail": "listed"},
     "ses:SendEmail": {"ses:SendRawEmail": "listed", "ses:SendTemplatedEmail": "listed"},
     "shield:DescribeAttack": {"shield:DescribeProtectionGroup": "listed"},
