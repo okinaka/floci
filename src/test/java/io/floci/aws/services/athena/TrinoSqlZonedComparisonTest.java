@@ -104,7 +104,7 @@ class TrinoSqlZonedComparisonTest {
     void whatNeedsNoInstantStaysAsWritten() {
         for (String comparison : List.of("z IN (a, b)", "z IN ('a')", "NULL IN (SELECT b FROM u)",
                 "(NULL) NOT IN (SELECT b FROM u)", "5 IN (SELECT b FROM u)", "'a' = ANY (SELECT b FROM u)",
-                "z - n IN (SELECT b FROM u)", "n + 1 > ALL (SELECT b FROM u)",
+                "n + 1 > ALL (SELECT b FROM u)",
                 "a || b IN (SELECT b FROM u)", "z = any_value(b)", "EXISTS (SELECT b FROM u)",
                 "'z IN (SELECT b FROM u)'", "\"in\" (SELECT 1)", "1 /* z IN (SELECT b FROM u) */")) {
             String rest = " FROM (SELECT " + ZONE + " FROM t)";
@@ -112,6 +112,13 @@ class TrinoSqlZonedComparisonTest {
             assertEquals("SELECT " + comparison + rest.replace(ZONE, ZONED), translate("SELECT " + comparison + rest),
                     comparison);
         }
+    }
+
+    /** A sum that keeps the zone is compared by its instant, as the value alone is. */
+    @Test
+    void aSumWithAnIntervalFromAColumnIsGivenAsItsInstant() {
+        assertEquals("SELECT floci_instant(floci_difference(z, n)) IN (SELECT b FROM u) FROM (SELECT " + ZONED + " FROM t)",
+                translate("SELECT z - n IN (SELECT b FROM u) FROM (SELECT " + ZONE + " FROM t)"));
     }
 
     @Test

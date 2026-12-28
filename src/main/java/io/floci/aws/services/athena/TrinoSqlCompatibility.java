@@ -237,6 +237,18 @@ final class TrinoSqlCompatibility {
             "CREATE OR REPLACE MACRO floci_plus(v, n) AS " + sum("floci_v + floci_n") + ";",
             "CREATE OR REPLACE MACRO floci_plus_months(v, n) AS " + sum("floci_v + (floci_zone_add(" + ZONED_VALUE
                     + ", floci_n) - " + VALUE_INSTANT + ")") + ";",
+            "CREATE OR REPLACE MACRO floci_plus_interval(v, n) AS " + sum("floci_v + CASE WHEN date_part('year', floci_n) = 0"
+                    + " AND date_part('month', floci_n) = 0 THEN floci_n ELSE floci_zone_add(" + ZONED_VALUE
+                    + ", floci_n) - " + VALUE_INSTANT + " END") + ";",
+            "CREATE OR REPLACE MACRO floci_zoned_sum(v, n, a, b) AS a + b"
+                    + ", (v TIMESTAMPTZ, n INTERVAL, a, b) AS floci_plus_interval(a, n)"
+                    + ", (v INTERVAL, n TIMESTAMPTZ, a, b) AS floci_plus_interval(b, v);",
+            "CREATE OR REPLACE MACRO floci_sum_of" + byZonedType("a, b, s, t", "s",
+                    let("floci_a", "a", let("floci_b", "b", "floci_zoned_sum(floci_a, floci_b, floci_a, floci_b)"))) + ";",
+            "CREATE OR REPLACE MACRO floci_sum(v, n) AS " + ofBoth("floci_sum_of", "+") + ";",
+            "CREATE OR REPLACE MACRO floci_difference_of"
+                    + byZonedType("a, b, s, t", "s", "floci_plus_interval(a, -CAST(b AS INTERVAL))") + ";",
+            "CREATE OR REPLACE MACRO floci_difference(v, n) AS " + ofBoth("floci_difference_of", "-") + ";",
             "CREATE OR REPLACE MACRO floci_date_diff(p, a, b) AS CASE"
                     + " WHEN NOT (floci_is_zone_type(typeof(a)) OR floci_is_zone_type(typeof(b))"
                     + " OR typeof(a) = " + ZONED_TIMESTAMP_TYPE + " OR typeof(b) = " + ZONED_TIMESTAMP_TYPE + ")"
@@ -369,6 +381,10 @@ final class TrinoSqlCompatibility {
     private static final List<String> RANGE = List.of("RANGE");
     /** Words a window frame's bound follows, so a parenthesis after one opens no call. */
     private static final Set<String> FRAME_KEYWORDS = Set.of("RANGE", "BETWEEN", "AND");
+    /** The words that open a window's frame without a {@code RANGE}. */
+    private static final Set<String> FRAME_UNITS = Set.of("ROWS", "GROUPS");
+    /** The words that end a bound of a window's frame that is given by an offset. */
+    private static final Set<String> FRAME_DIRECTIONS = Set.of("PRECEDING", "FOLLOWING");
     private static final List<String> INTERVAL = List.of("INTERVAL");
     private static final List<String> SELECT = List.of("SELECT");
     /** The units of an interval that is a length of time, which DuckDB adds to an instant as Athena does. */
@@ -429,6 +445,9 @@ final class TrinoSqlCompatibility {
     private static final List<String> NEIGHBOUR_FUNCTIONS = List.of("LAG", "LEAD");
     private static final String ROW = "ROW";
     private static final String NULL = "NULL";
+    private static final String NOW = "NOW";
+    /** The most calls of a sum that stand one in another: DuckDB refuses an expression of too many. */
+    private static final int MOST_NESTED_SUMS = 32;
     /** The zones other than UTC whose types floci-duck casts to one another in one request. */
     static final int CASTABLE_ZONE_TYPES = 32;
     /** The types a literal is written with that {@code AT TIME ZONE} can follow. */
@@ -509,6 +528,19 @@ final class TrinoSqlCompatibility {
             overloads.append(", (").append(parameters).append(' ').append(type).append(") AS ").append(same);
         }
         return overloads.append(", (").append(parameters).append(" TIMESTAMPTZ) AS ").append(zoned).toString();
+    }
+
+    /**
+     * The body of a macro of {@code v} and {@code n} that calls {@code macro} with the two and with what DuckDB's
+     * {@code operator} gives for them, by whose type its overloads pick: the types of the two alone tell nothing when
+     * one is a {@code NULL} of no type. Both are read first, since DuckDB does not know the type of an aggregate or a
+     * window function when it chooses an overload. The result is given twice, once to pick by: an overload casts that
+     * to the type it names.
+     */
+    private static String ofBoth(String macro, String operator) {
+        String result = "floci_p[1] " + operator + " floci_p[2]";
+        return "list_transform(list_zip([v], [n]), lambda floci_p: " + macro + "(floci_p[1], floci_p[2], " + result
+                + ", " + result + "))[1]";
     }
 
     /**
@@ -876,7 +908,7 @@ final class TrinoSqlCompatibility {
      * The call starting at {@code i} as the macro that reads a value of a zone's type in that zone, and any
      * other value as the call itself does; null for anything else:
      * <ul>
-     *   <li>{@code date(x)} and a cast to {@code DATE} or {@code VARCHAR} (see {@link #zonedCast});</li>
+     *   <li>{@code date(x)} and a cast to {@code DATE}, {@code VARCHAR} or {@code JSON} (see {@link #zonedCast});</li>
      *   <li>{@code hour(x)} and the other {@link #ZONED_FIELDS}, and {@code extract(hour FROM x)}, as
      *       {@code floci_date_part('hour', x)};</li>
      *   <li>{@code date_trunc(unit, x)} as {@code floci_date_trunc(unit, x)}, whose result has the zone's type
@@ -884,7 +916,7 @@ final class TrinoSqlCompatibility {
      *       type when one of its branches has it, so the macro holds a branch that is never taken and is
      *       {@code x} itself. The zone's midnight may be skipped or repeated by a clock change: the result is
      *       then the first instant of the day, or the midnight with the offset {@code x} has.</li>
-     *   <li>the sort key of a window whose frame is a {@code RANGE} of an interval (see {@link #rangeSortKey}).</li>
+     *   <li>the sort key of a window whose frame is a {@code RANGE} of an offset (see {@link #rangeSortKey}).</li>
      * </ul>
      */
     private static Rewrite zonedRead(String sql, int i) {
@@ -1119,7 +1151,9 @@ final class TrinoSqlCompatibility {
      * reaches an interval away; null for any other. DuckDB compares such a frame's bounds with the key through a
      * cast that floci-duck's zone types have not, so an interval of nothing is added to the key: that gives a
      * zoned key DuckDB's own zoned type and the same instant, and any other key an interval can be added to the
-     * value it had.
+     * value it had. Where a column or an expression says how far the frame reaches, which can be a number too, the
+     * {@code floci_instant} macro gives the key that type, and so it does the key of a named window that another
+     * takes over for such a frame (see {@link #lendsItsKey}).
      */
     private static Rewrite rangeSortKey(String sql, int i) {
         int start = keywordsEnd(sql, i, ORDER_BY);
@@ -1129,15 +1163,82 @@ final class TrinoSqlCompatibility {
         }
         String rest = sql.substring(start, start + length);
         int range = lastTopLevel(rest, at -> keywordsEnd(rest, at, RANGE) > at);
-        if (range < 0 || !holdsInterval(rest.substring(range))) {
+        boolean interval = range >= 0 && holdsInterval(rest.substring(range));
+        if (range < 0 ? !lendsItsKey(sql, i, rest) : !interval && !holdsComputedOffset(rest.substring(range))) {
             return null;
         }
-        Matcher key = SORT_KEY.matcher(withoutComments(rest.substring(0, range)));
+        int end = range < 0 ? length : range;
+        Matcher key = SORT_KEY.matcher(withoutComments(rest.substring(0, end)));
         if (!key.matches() || key.group(1).isBlank()) {
             return null;
         }
-        return new Rewrite(sql.substring(i, start) + " (" + withZonedReads(key.group(1).strip())
-                + ") + INTERVAL '0' SECOND" + key.group(2), start + range);
+        String value = withZonedReads(key.group(1).strip());
+        return new Rewrite(sql.substring(i, start) + (interval ? " (" + value + ") + INTERVAL '0' SECOND"
+                : " floci_instant(" + value + ")") + key.group(2), start + end);
+    }
+
+    /**
+     * Whether the {@code ORDER BY} at {@code i}, which {@code key} follows up to its closing parenthesis, sorts a
+     * window of a {@code WINDOW} clause by one key and without a frame, in a statement where a window takes over a
+     * named one and adds a {@code RANGE} of an offset: {@code OVER (w RANGE gap PRECEDING)}.
+     */
+    private static boolean lendsItsKey(String sql, int i, String key) {
+        if (splitTopLevel(key, true).size() != 1
+                || tokens(key, key.length()).stream().anyMatch(token -> FRAME_UNITS.contains(word(key, token)))) {
+            return false;
+        }
+        List<Span> before = tokens(sql, i);
+        int open = before.size() - 1;
+        for (int depth = 0; open >= 0; open--) {
+            char c = sql.charAt(before.get(open).start());
+            if (c == ')') {
+                depth++;
+            } else if (c == '(' && --depth < 0) {
+                break;
+            }
+        }
+        return open >= 3 && "AS".equals(word(sql, before.get(open - 1))) && isName(sql, before.get(open - 2))
+                && !opensSubquery(sql, before.get(open).start()) && extendsANamedWindow(sql);
+    }
+
+    /** Whether a window of {@code sql} takes over a named one and adds a frame that is a {@code RANGE} of an offset. */
+    private static boolean extendsANamedWindow(String sql) {
+        List<Span> tokens = tokens(sql, sql.length());
+        for (int j = 2; j < tokens.size(); j++) {
+            int open = tokens.get(j - 2).start();
+            if ("RANGE".equals(word(sql, tokens.get(j))) && sql.charAt(open) == '(' && isName(sql, tokens.get(j - 1))) {
+                int close = matchingParen(sql, open);
+                String bounds = close < 0 ? "" : sql.substring(tokens.get(j).start(), close);
+                if (holdsInterval(bounds) || holdsComputedOffset(bounds)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Whether a column or an expression says how far one of the {@code bounds} of a frame reaches, not a number alone. */
+    private static boolean holdsComputedOffset(String bounds) {
+        boolean computed = false;
+        int depth = 0;
+        for (Span token : tokens(bounds, bounds.length())) {
+            char c = bounds.charAt(token.start());
+            String word = word(bounds, token);
+            if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                depth--;
+            } else if (depth == 0 && FRAME_KEYWORDS.contains(word)) {
+                computed = false;
+            } else if (depth == 0 && FRAME_DIRECTIONS.contains(word)) {
+                if (computed) {
+                    return true;
+                }
+            } else {
+                computed |= (Character.isLetter(c) || c == '_' || c == '"') && !"UNBOUNDED".equals(word);
+            }
+        }
+        return false;
     }
 
     /** Whether {@code bounds} writes an {@code INTERVAL}, in parentheses or not, other than as a function's argument. */
@@ -1201,11 +1302,18 @@ final class TrinoSqlCompatibility {
         return "floci_date_part('" + field.toLowerCase(Locale.ROOT) + "', " + withZonedReads(value).stripLeading() + ")";
     }
 
-    /** A cast to {@code VARCHAR} or {@code DATE} as the macro that reads a zone's type; null for any other cast. */
+    /**
+     * A cast to {@code VARCHAR} or {@code DATE} as the macro that reads a zone's type, and one to {@code JSON} of the
+     * value the {@code floci_instant} macro gives, since DuckDB writes a value of a zone's type without the quotes of
+     * a JSON text; null for any other cast.
+     */
     private static String zonedCast(String function, String inner) {
         int as = lastTopLevel(inner, i -> keywordsEnd(inner, i, AS) > i);
         if (as >= 0 && VARCHAR_TYPE.matcher(withoutComments(inner.substring(as + 2)).strip()).matches()) {
             return "floci_varchar(" + withZonedReads(inner.substring(0, as)) + ")";
+        }
+        if (as >= 0 && "JSON".equalsIgnoreCase(withoutComments(inner.substring(as + 2)).strip())) {
+            return function + "(floci_instant(" + withZonedReads(inner.substring(0, as)) + ") " + inner.substring(as) + ")";
         }
         return dateCast(function, inner);
     }
@@ -2354,48 +2462,218 @@ final class TrinoSqlCompatibility {
     }
 
     /**
-     * {@code sql} with each {@link #intervalProduct} added to or taken from a value that can be of a zone's type as a
-     * call of the macro that gives the sum that type too, as Trino keeps the zone: DuckDB's own operator gives its
-     * zoned type, which is read and shown in UTC. {@code floci_plus} adds a length of time, {@code floci_plus_months}
-     * one of months or years on the zone's calendar; both are DuckDB's operator for any other value. What
-     * {@link #withZonedAtTimeZone} and {@link #withMixedZonesPaired} wrote has its intervals in it already.
+     * {@code sql} with each sum of a value that can be of a zone's type and what can be an interval, in either order,
+     * as a call of the macro that gives the sum that type too, as Trino keeps the zone: DuckDB's own operator gives
+     * its zoned type, which is read and shown in UTC. {@code floci_plus} adds a length of time,
+     * {@code floci_plus_months} one of months or years on the zone's calendar. Where no literal tells the interval,
+     * {@code floci_sum} and {@code floci_difference} pick by the types of the two, and by the interval itself when
+     * it is one. All of them are DuckDB's operator for any other value. What {@link #withZonedAtTimeZone} and
+     * {@link #withMixedZonesPaired} wrote has the literals after it in it already.
      */
     private static String withZonedIntervals(String sql) {
-        String text = sql;
-        List<Span> tokens = tokens(text, text.length());
-        int j = 0;
-        while (j < tokens.size()) {
-            boolean shift = isSign(text, tokens.get(j)) && intervalProduct(text, tokens, j + 1) != null;
-            Span operand = shift ? operandBefore(text, tokens.get(j).start()) : null;
-            j++;
-            if (operand == null || isNeverOfAZoneType(text.substring(operand.start(), operand.end()))) {
-                continue;
-            }
-            List<IntervalTerm> terms = intervalsAfter(text, operand.start(), operand.end());
-            if (terms.isEmpty()) {
-                continue;
-            }
-            String sum = text.substring(operand.start(), operand.end());
-            for (IntervalTerm term : terms) {
-                sum = (term.calendar() ? "floci_plus_months(" : "floci_plus(") + sum + ", " + term.prefix(text)
-                        + withZonedIntervals(text.substring(term.amount(), term.end())) + ")";
-            }
-            text = text.substring(0, operand.start()) + sum + text.substring(terms.getLast().end());
-            int end = operand.start() + sum.length();
-            tokens = tokens(text, text.length());
-            j = 0;
-            while (j < tokens.size() && tokens.get(j).start() < end) {
-                j++;
-            }
-        }
-        return text;
+        List<Span> tokens = tokens(sql, sql.length());
+        return tokens.isEmpty() ? sql : sql.substring(0, tokens.getFirst().start())
+                + zonedSums(sql, tokens, 0, tokens.size()).text() + sql.substring(tokens.getLast().end());
     }
 
-    /** Whether {@code operand} is a literal, the current time, or what an earlier rewrite added its intervals to. */
-    private static boolean isNeverOfAZoneType(String operand) {
-        String upper = operand.toUpperCase(Locale.ROOT);
-        return operand.endsWith("'") || upper.startsWith("FLOCI_") || EXPRESSION_KEYWORDS.contains(upper)
-                || callClose(operand, 0, "NOW") == operand.length() - 1;
+    /** The tokens from {@code first} to before {@code end} as {@link #withZonedIntervals} has them. */
+    private static Sums zonedSums(String sql, List<Span> tokens, int first, int end) {
+        StringBuilder text = new StringBuilder();
+        int nested = 0;
+        int copied = tokens.get(first).start();
+        int j = first;
+        while (j < end) {
+            List<SumTerm> terms = startsSum(sql, tokens, j) ? sumTerms(sql, tokens, j, end) : List.of();
+            if (terms.size() < 2) {
+                j++;
+                continue;
+            }
+            Sums sum = zonedSum(sql, tokens, terms);
+            nested = Math.max(nested, sum.nested());
+            text.append(sql, copied, tokens.get(j).start()).append(sum.text());
+            j = terms.getLast().last() + 1;
+            copied = tokens.get(j - 1).end();
+        }
+        return new Sums(text.append(sql, copied, tokens.get(end - 1).end()).toString(), nested);
+    }
+
+    /** A {@code text} with its sums as calls, of which at most {@code nested} stand one in another. */
+    private record Sums(String text, int nested) {
+    }
+
+    /**
+     * The sum of {@code terms}, which are added from left to right. One that would nest more than
+     * {@link #MOST_NESTED_SUMS} calls keeps its operator, other than before an interval literal. That is told by the
+     * terms so far alone, so that a sum reads the same wherever the query repeats it, as after a {@code GROUP BY}.
+     */
+    private static Sums zonedSum(String sql, List<Span> tokens, List<SumTerm> terms) {
+        SumTerm first = terms.getFirst();
+        Sums start = zonedSums(sql, tokens, first.first(), first.last() + 1);
+        String sum = start.text();
+        int nested = start.nested();
+        TermKind kind = first.kind();
+        int end = tokens.get(first.last()).end();
+        for (SumTerm term : terms.subList(1, terms.size())) {
+            Sums other = zonedSums(sql, tokens, term.first(), term.last() + 1);
+            String value = other.text();
+            nested = Math.max(nested, other.nested());
+            boolean minus = sql.charAt(tokens.get(term.first() - 1).start()) == '-';
+            boolean literal = kind == TermKind.VALUE && term.kind().isInterval();
+            boolean call = literal || nested < MOST_NESTED_SUMS && term.kind() == TermKind.VALUE
+                    && (kind == TermKind.VALUE || kind.isInterval() && !minus);
+            if (literal) {
+                sum = plus(sum, (minus ? value.startsWith("-") ? "- " : "-" : "") + value, term.kind());
+            } else if (call && kind.isInterval()) {
+                sum = plus(value, sum, kind);
+            } else if (call) {
+                sum = (minus ? "floci_difference(" : "floci_sum(") + sum + ", " + value + ")";
+            } else {
+                sum += sql.substring(end, tokens.get(term.first()).start()) + value;
+            }
+            nested += call ? 1 : 0;
+            kind = kind.with(term.kind(), minus);
+            end = tokens.get(term.last()).end();
+        }
+        return new Sums(sum, nested);
+    }
+
+    private static String plus(String value, String interval, TermKind kind) {
+        return (kind == TermKind.MONTHS ? "floci_plus_months(" : "floci_plus(") + value + ", " + interval + ")";
+    }
+
+    /** What a term of a sum can be, as far as the query shows. */
+    private enum TermKind {
+        /** An {@link #intervalProduct} that is a length of time. */
+        LENGTH,
+        /** One of months or years. */
+        MONTHS,
+        /** A number, a text or a {@code NULL}, which are written out. */
+        CONSTANT,
+        /** A date, a time or a timestamp without a zone's type: a literal, the current one, or an earlier rewrite's. */
+        MOMENT,
+        /** Anything else, which can be a value of a zone's type or an interval. */
+        VALUE;
+
+        private boolean isInterval() {
+            return this == LENGTH || this == MONTHS;
+        }
+
+        /** What the sum of a term of this kind and an {@code other} is, or the difference when {@code minus}. */
+        private TermKind with(TermKind other, boolean minus) {
+            if (this == CONSTANT || other == CONSTANT) {
+                return CONSTANT;
+            }
+            if (isInterval() && other.isInterval()) {
+                return this == MONTHS ? this : other;
+            }
+            if (other.isInterval()) {
+                return this;
+            }
+            return minus || other == VALUE && this != MOMENT ? VALUE : MOMENT;
+        }
+    }
+
+    /** The term of a sum from the token {@code first} to the token {@code last}, with the signs before it. */
+    private record SumTerm(int first, int last, TermKind kind) {
+    }
+
+    /** Whether a sum can start at the token {@code j}: the first one, or one after what no value ends with. */
+    private static boolean startsSum(String sql, List<Span> tokens, int j) {
+        return j == 0 || "([,=<>".indexOf(sql.charAt(tokens.get(j - 1).start())) >= 0
+                || NO_VALUE_KEYWORDS.contains(word(sql, tokens.get(j - 1)));
+    }
+
+    /** The terms of the sum that starts at the token {@code first}, as many as can be read before {@code end}. */
+    private static List<SumTerm> sumTerms(String sql, List<Span> tokens, int first, int end) {
+        List<SumTerm> terms = new ArrayList<>();
+        int j = first;
+        while (true) {
+            SumTerm term = j < end ? sumTerm(sql, tokens, j) : null;
+            if (term == null || term.last() >= end) {
+                return terms;
+            }
+            terms.add(term);
+            j = term.last() + 2;
+            if (j > end || !isSign(sql, tokens.get(j - 1))) {
+                return terms;
+            }
+        }
+    }
+
+    /**
+     * The term at the token {@code first}: values and numbers with {@code *}, {@code /} or {@code %} between them.
+     * Null when none is read there, and when what follows binds tighter than the sum or joins its text to another.
+     */
+    private static SumTerm sumTerm(String sql, List<Span> tokens, int first) {
+        IntervalProduct interval = intervalProduct(sql, tokens, first);
+        SumTerm term = interval == null ? product(sql, tokens, first)
+                : new SumTerm(first, interval.last(), interval.calendar() ? TermKind.MONTHS : TermKind.LENGTH);
+        if (term == null) {
+            return null;
+        }
+        int next = term.last() + 1;
+        boolean goesOn = next < tokens.size() && ("%|.[:'".indexOf(sql.charAt(tokens.get(next).start())) >= 0
+                || next + 2 < tokens.size() && endsAtTimeZone(sql, tokens, next + 2)
+                || next + 1 < tokens.size() && joins(word(sql, tokens.get(next - 1)), word(sql, tokens.get(next)),
+                        word(sql, tokens.get(next + 1))));
+        return goesOn ? null : term;
+    }
+
+    /** Whether {@code next} and the word {@code after} it go on with a value or a type that seems to end with {@code last}. */
+    private static boolean joins(String last, String next, String after) {
+        return "DOUBLE".equals(last) && "PRECISION".equals(next)
+                || LITERAL_TYPES.contains(last) && ("WITH".equals(next) || "WITHOUT".equals(next)) && "TIME".equals(after)
+                || "WITHIN".equals(next) && "GROUP".equals(after)
+                || ("IGNORE".equals(next) || "RESPECT".equals(next)) && "NULLS".equals(after);
+    }
+
+    /** Whether the token {@code j} is the {@code INTERVAL} of one whose amount is no text, as DuckDB takes it. */
+    private static boolean startsUnquotedInterval(String sql, List<Span> tokens, int j) {
+        char amount = j + 1 < tokens.size() ? sql.charAt(tokens.get(j + 1).start()) : ' ';
+        return INTERVAL.contains(word(sql, tokens.get(j))) && (amount == '(' || Character.isDigit(amount));
+    }
+
+    /** The product at the token {@code first} that is no {@link #intervalProduct}, or null when none is read there. */
+    private static SumTerm product(String sql, List<Span> tokens, int first) {
+        TermKind kind = TermKind.CONSTANT;
+        int j = first;
+        while (true) {
+            while (j < tokens.size() && isSign(sql, tokens.get(j))) {
+                j++;
+            }
+            if (j == tokens.size() || startsUnquotedInterval(sql, tokens, j)) {
+                return null;
+            }
+            IntervalProduct interval = intervalFactor(sql, tokens, j);
+            boolean literal = LITERAL_TYPES.contains(word(sql, tokens.get(j))) && j + 1 < tokens.size()
+                    && sql.charAt(tokens.get(j + 1).start()) == '\'';
+            int last = interval != null ? interval.last() : literal ? j + 1 : numberEnd(sql, tokens, j);
+            if (last < 0) {
+                return null;
+            }
+            TermKind factor = interval != null ? TermKind.VALUE
+                    : factorKind(sql.substring(tokens.get(j).start(), tokens.get(last).end()));
+            kind = factor == TermKind.CONSTANT ? kind : factor;
+            if (last + 1 == tokens.size() || "*/%".indexOf(sql.charAt(tokens.get(last + 1).start())) < 0) {
+                return new SumTerm(first, last, kind);
+            }
+            j = last + 2;
+        }
+    }
+
+    /** What {@code factor}, which is no interval literal, can be on its own. */
+    private static TermKind factorKind(String factor) {
+        String value = withoutEnclosingParentheses(factor);
+        if (value.startsWith("'") || NUMBER.matcher(value).matches() || NULL.equalsIgnoreCase(value)) {
+            return TermKind.CONSTANT;
+        }
+        List<Span> tokens = tokens(value, value.length());
+        String name = tokens.isEmpty() ? "" : word(value, tokens.getFirst());
+        boolean literal = LITERAL_TYPES.contains(name) && tokens.size() == 2 && value.endsWith("'");
+        boolean call = tokens.size() > 1 && closing(value, tokens, 1) == tokens.size() - 1
+                && (name.startsWith("FLOCI_") || NOW.equals(name));
+        return literal || call || EXPRESSION_KEYWORDS.contains(value.toUpperCase(Locale.ROOT))
+                ? TermKind.MOMENT : TermKind.VALUE;
     }
 
     /** Index just past the {@link #intervalsAfter} the value, or {@code end} when there are none. */
