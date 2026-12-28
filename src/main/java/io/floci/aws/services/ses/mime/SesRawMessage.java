@@ -156,13 +156,15 @@ public final class SesRawMessage {
         return value == null ? "" : value;
     }
 
-    /** Whether the message has an HTML body: a {@code text/html} part that is not an attachment. */
+    /** Whether the message has an HTML body: a {@code text/html} part that is not an attachment, nor inside one. */
     public static boolean hasHtmlBody(Entity entity) {
+        if ("attachment".equalsIgnoreCase(entity.getDispositionType()) || entity.getFilename() != null) {
+            return false;
+        }
         if (entity.getBody() instanceof Multipart multipart) {
             return multipart.getBodyParts().stream().anyMatch(SesRawMessage::hasHtmlBody);
         }
-        return entity.getBody() instanceof TextBody && "text/html".equalsIgnoreCase(entity.getMimeType())
-                && !"attachment".equalsIgnoreCase(entity.getDispositionType()) && entity.getFilename() == null;
+        return entity.getBody() instanceof TextBody && "text/html".equalsIgnoreCase(entity.getMimeType());
     }
 
     /** Whether {@code name} is an {@code X-SES-*} control header, which SES consumes rather than delivers. */

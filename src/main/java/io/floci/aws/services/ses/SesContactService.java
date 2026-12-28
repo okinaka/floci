@@ -655,7 +655,11 @@ public class SesContactService implements SesTaggable {
                 .toList();
     }
 
-    /** The stored contact, unless it is a temporary one whose time is up: every operation takes it as deleted. */
+    /**
+     * The stored contact, unless it is a temporary one whose time is up: every operation takes it as deleted. It
+     * stays in the store until its address is recorded again or the list is deleted, as looking for such contacts
+     * on each send would read the whole list.
+     */
     private Optional<Contact> findContact(String key) {
         return contactStore.get(key).filter(contact -> !contact.hasExpiredAt(Instant.now(clock)));
     }
@@ -931,7 +935,6 @@ public class SesContactService implements SesTaggable {
                     || findContact(key).isPresent()) {
                 return;
             }
-            deleteExpiredContacts(listName, region);
             Contact contact = new Contact(email);
             Instant now = Instant.now(clock);
             contact.setDefaultSubscriptionStatus("OPT_OUT");
@@ -941,17 +944,6 @@ public class SesContactService implements SesTaggable {
             contactStore.put(key, contact);
         }
         LOG.infov("Recorded temporary SES contact {0} in list {1} on send (region {2})", email, listName, region);
-    }
-
-    // Reads already leave these out, so they are removed only where more are added, to keep the store small.
-    private void deleteExpiredContacts(String listName, String region) {
-        String prefix = "contact::" + region + "::" + listName + "::";
-        Instant now = Instant.now(clock);
-        List<String> expired = contactStore.keys().stream()
-                .filter(key -> key.startsWith(prefix)
-                        && contactStore.get(key).filter(contact -> contact.hasExpiredAt(now)).isPresent())
-                .toList();
-        expired.forEach(contactStore::delete);
     }
 
     /**

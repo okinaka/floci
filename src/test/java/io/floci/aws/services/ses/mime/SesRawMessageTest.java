@@ -217,6 +217,11 @@ class SesRawMessageTest {
                 + "--r\r\nContent-Type: text/html\r\nContent-ID: <h>\r\n\r\n<p>x</p>\r\n--r--\r\n"));
         assertFalse(hasHtmlBody(mixed + text + file + forwarded + "--m--\r\n"));
         assertFalse(hasHtmlBody("Subject: s\r\n\r\nx"));
+
+        String attachedAlternative = alternative.replaceFirst("\r\n",
+                "\r\nContent-Disposition: attachment; filename=\"receipt.mime\"\r\n");
+        assertFalse(hasHtmlBody(mixed + text + "--m\r\n" + attachedAlternative + "--m--\r\n"));
+        assertTrue(hasHtmlBody(mixed + text + "--m\r\n" + alternative + "--m--\r\n"));
     }
 
     private static boolean hasHtmlBody(String mime) {

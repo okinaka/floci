@@ -323,16 +323,13 @@ class SesTemporaryContactTest {
     }
 
     @Test
-    void expiredContacts_leaveTheStoreWhenAnotherIsRecorded() {
-        contacts.createContact(LIST, "bob@example.com", null, null, null, null, REGION);
+    void expiredContact_leavesTheStoreWithItsList() {
         send(TO);
         clock.advance(LIFETIME);
-        assertEquals(2, builder.contactStore().scan(key -> true).size());
 
-        send("carol@example.com");
+        contacts.deleteContactList(LIST, REGION);
 
-        assertEquals(List.of("bob@example.com", "carol@example.com"), builder.contactStore().scan(key -> true)
-                .stream().map(Contact::getEmailAddress).sorted().toList());
+        assertTrue(builder.contactStore().scan(key -> true).isEmpty());
     }
 
     @Test
